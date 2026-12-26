@@ -1,4 +1,4 @@
-# GTA Teresina — Definitive Remaster
+# GTA Teresina — Definitive Remaster 2.0 (etapa da cidade)
 
 Jogo de mundo aberto 3D em Godot 4.8, reconstruído a partir da versão web (Three.js).
 
@@ -9,15 +9,16 @@ Jogo de mundo aberto 3D em Godot 4.8, reconstruído a partir da versão web (Thr
 
 Assinado com chave de depuração: serve para instalar e testar, não para a Play Store.
 
-![Ponte Estaiada](capturas/05_ponte.png)
+![Antes e depois da reconstrução da cidade](capturas/cidade2/antes_depois.jpg)
 
 ## Desenvolver
-Abra a pasta no Godot 4.8. Testes: `godot --headless --path . -s tests/run.gd`.
+Abra a pasta no Godot 4.8. Testes: `-s tests/run.gd` (jogabilidade), `tests/audit.gd` (objetos na pista), `tests/drive.gd` (percurso e trânsito), `tests/perf.gd` (tempo de geração), sempre com `godot --headless --path .`.
 Teclado no PC: WASD, Shift, Espaço, F (veículo), E (ação), J (atacar), Q (arma), M (mapa).
 
-[Relatório da remasterização](docs/RELATORIO.md). O projeto anterior está em `original/`.
+[Relatório da cidade 2.0](docs/CIDADE_2.0.md) · [Catálogo de recursos e licenças](docs/ASSETS.md) · [Relatório da primeira versão](docs/RELATORIO.md). O projeto anterior está em `original/`.
 
 ## Créditos
 - Mapa: © colaboradores do OpenStreetMap (ODbL).
 - Animações humanoides: Universal Animation Library, Quaternius (CC0).
 - Árvores: Stylized Nature MegaKit, Quaternius (CC0).
+- Texturas PBR: ambientCG (CC0).

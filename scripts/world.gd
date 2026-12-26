@@ -23,16 +23,24 @@ var chunks: Dictionary = {}
 var tree_meshes: Array = []
 var far_meshes: Array = []
 var rng := RandomNumberGenerator.new()
+var roadnet: Roads
+var props: Dictionary = {}
+var spots: Dictionary = {}
+var pending: Dictionary = {}
 var view_dist := 380.0
 
 func _ready() -> void:
 	rng.seed = 91
+	roadnet = Roads.new(self)
 	_materials()
 	_load_map()
+	roadnet.build()
 	occ.resize(OW * OH)
 	_mark_base()
 	Landmarks.build(self)
 	_place_buildings()
+	roadnet.furnish()
+	_place_vegetation()
 	_load_trees()
 	_build_ground()
 
@@ -48,6 +56,8 @@ func _materials() -> void:
 	tex.seamless = true
 	tex.noise = noise
 	mat.set_shader_parameter("grain", tex)
+	mat.set_shader_parameter("albedo_tex", load("res://assets/pbr/albedo.png"))
+	mat.set_shader_parameter("normal_tex", load("res://assets/pbr/normal.png"))
 	pool_mat = StandardMaterial3D.new()
 	pool_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	pool_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
@@ -69,17 +79,28 @@ func _load_map() -> void:
 		rivers.append({"pts": pts, "half": half})
 		for i in range(1, pts.size()):
 			_hash_seg(river_hash, 100.0, pts[i - 1], pts[i], half + 14.0, [pts[i - 1], pts[i], half])
+	var lines: Array = []
+	var halves: Array = []
 	for r in data.roads:
 		var cls := int(r[1])
 		var ow := int(r[2]) == 1
-		var pts := _densify(_flat(r[3]), 40.0)
 		var w: float = (8.0 if ow else 11.0) if cls == 0 else ((7.0 if ow else 9.5) if cls == 1 else (5.5 if ow else 7.5))
-		var road := {"name": data.names[int(r[0])], "cls": cls, "oneway": ow, "pts": pts, "w": w}
-		roads.append(road)
+		lines.append(_flat(r[3]))
+		halves.append(w / 2)
+		roads.append({"name": data.names[int(r[0])], "cls": cls, "oneway": ow, "w": w, "id": roads.size(), "chunks": {}})
+	roadnet.stitch(lines, halves)
+	for li in roads.size():
+		var road: Dictionary = roads[li]
+		var pts := _densify(lines[li], 40.0)
+		road.pts = pts
+		var w: float = road.w
 		for i in range(1, pts.size()):
 			var mid := (pts[i - 1] + pts[i]) / 2.0
+			road.chunks[Vector2i((mid / CH).floor())] = true
+			road.chunks[Vector2i((pts[i - 1] / CH).floor())] = true
+			road.chunks[Vector2i((pts[i] / CH).floor())] = true
 			_push(road_segs, Vector2i((mid / CH).floor()), [road, i])
-			_hash_seg(road_hash, 24.0, pts[i - 1], pts[i], w / 2 + 2.5, [pts[i - 1], pts[i], w])
+			_hash_seg(road_hash, 24.0, pts[i - 1], pts[i], w / 2 + 6.0, [pts[i - 1], pts[i], w])
 
 func _flat(a: Array) -> PackedVector2Array:
 	var out := PackedVector2Array()
@@ -121,6 +142,36 @@ func on_road(p: Vector2) -> bool:
 	for s in road_hash.get(Vector2i((p / 24.0).floor()), []):
 		if seg_dist(p, s[0], s[1]) < s[2] / 2 + 2.0: return true
 	return false
+
+## Folga até a pista mais próxima (negativa = sobre o asfalto).
+func road_gap(p: Vector2) -> float:
+	var best := 99.0
+	for s in road_hash.get(Vector2i((p / 24.0).floor()), []):
+		best = minf(best, seg_dist(p, s[0], s[1]) - s[2] / 2)
+	return best
+
+## Lugar válido para um objeto: fora da pista, fora de prédios e rios, sem empilhar.
+func prop_ok(p: Vector2, clear: float, space: float) -> bool:
+	if road_gap(p) < clear - 0.01 or river_dist(p) < 4.0: return false
+	if collide(p, minf(clear, 1.0)) != Vector2.ZERO: return false
+	var c := Vector2i((p / 10.0).floor())
+	for x in range(-1, 2):
+		for y in range(-1, 2):
+			for q: Vector2 in spots.get(c + Vector2i(x, y), []):
+				if q.distance_to(p) < minf(space, 9.0): return false
+	return true
+
+func _take(p: Vector2) -> void:
+	_push(spots, Vector2i((p / 10.0).floor()), p)
+
+func add_lamp(p: Vector2, yaw: float) -> void:
+	_take(p)
+	_push(lamps, Vector2i((p / CH).floor()), [p, yaw])
+
+func add_prop(p: Vector2, yaw: float, kind: String) -> void:
+	_take(p)
+	reserve(p, 1.5, 1.5)
+	_push(props, Vector2i((p / CH).floor()), [p, yaw, kind])
 
 func in_water(p: Vector2) -> bool:
 	return river_dist(p) < -1.0 and not on_road(p)
@@ -222,10 +273,23 @@ func blocked(p: Vector2) -> bool:
 	return collide(p, 0.2) != Vector2.ZERO
 
 func add_tree(p: Vector2, kind: int, s := 1.0) -> void:
+	if road_gap(p) < 1.25 or collide(p, 1.0) != Vector2.ZERO: return
+	_take(p)
 	_push(trees, Vector2i((p / CH).floor()), [p, kind, s])
 
+## O lote não pode encostar em nenhuma calçada.
+func _lot_clear(p: Vector2, w: float, d: float, yaw: float) -> bool:
+	var c := cos(yaw)
+	var s := sin(yaw)
+	for i in 4:
+		for j in 4:
+			var lx := (i / 3.0 - 0.5) * w
+			var lz := (j / 3.0 - 0.5) * d
+			if road_gap(p + Vector2(lx * c + lz * s, -lx * s + lz * c)) < 1.6: return false
+	return true
+
 func _place_buildings() -> void:
-	for row in 3:
+	for row in 4:
 		for r in roads:
 			var pts: PackedVector2Array = r.pts
 			for i in range(1, pts.size()):
@@ -243,26 +307,22 @@ func _place_buildings() -> void:
 						var d := 9.0 if style == "centro" else rng.randf_range(7, 10)
 						var off: float = r.w / 2 + 3.6 + d / 2 + row * 13.5 + (rng.randf() * 3 if row > 0 else 0.0)
 						var p := a + u * t + side_v * off * side
-						if row == 2 and rng.randf() < 0.25:
-							add_tree(p, rng.randi() % 3, rng.randf_range(0.8, 1.3))
+						# fundos de quadra: quintais arborizados entre as casas
+						if (row == 2 and rng.randf() < 0.3) or (row == 3 and rng.randf() < 0.55):
+							if is_free(p, 4, 4):
+								add_tree(p, rng.randi() % 2, rng.randf_range(0.8, 1.3))
+								reserve(p, 3, 3)
 						else:
 							var by := yaw + (PI if side > 0 else 0.0)
-							if is_free(p, w + 1, d + 1, by):
+							if is_free(p, w + 1, d + 1, by) and _lot_clear(p, w, d, by):
 								reserve(p, w, d, by)
-								_push(buildings, Vector2i((p / CH).floor()), [p, w, d, by, style, rng.randi()])
-								add_box(p, w, d, by)
+								# alguns lotes viram estacionamento aberto (sem colisão)
+								var parking: bool = row == 0 and r.cls < 2 and rng.randf() < 0.025
+								_push(buildings, Vector2i((p / CH).floor()), [p, w, d, by, "estac" if parking else style, rng.randi()])
+								if not parking: add_box(p, w, d, by)
 					t += rng.randf_range(10.5, 13.5)
-				if row != 0: continue
-				t = 9.0
-				while t < l:
-					var side: float = -1.0 if rng.randf() < 0.5 else 1.0
-					var p: Vector2 = a + u * t + side_v * (r.w / 2 + 1.8) * side
-					if river_dist(p) > 4.0:
-						if rng.randf() < 0.45:
-							add_tree(p, 2 if r.cls == 0 and rng.randf() < 0.6 else rng.randi() % 2, rng.randf_range(0.7, 1.0))
-						elif r.cls < 2:
-							_push(lamps, Vector2i((p / CH).floor()), [p, yaw + (0.0 if side > 0 else PI)])
-					t += 26.0
+
+func _place_vegetation() -> void:
 	for r in rivers:
 		var pts: PackedVector2Array = r.pts
 		for i in range(1, pts.size()):
@@ -316,29 +376,47 @@ func _load_trees() -> void:
 		t.cyl(0, 3.9, 0, 2.6, 0.2, 2.4, 6, col, 0, false)
 		far_meshes.append(t.mesh(mat))
 
+## Cobertura do solo por região: r = grama, g = capim seco, b = piso/cimentado.
+func _soil(p: Vector2) -> Color:
+	var total := Color(0, 0, 0)
+	for o: Vector2 in [Vector2.ZERO, Vector2(70, 0), Vector2(-70, 0), Vector2(0, 70), Vector2(0, -70)]:
+		var st: String = Geo.bairro(p + o).style
+		total += Color(0.12, 0.1, 0.65) if st == "centro" else Color(0.55, 0.3, 0.12) if st == "leste" else Color(0.5, 0.45, 0.0) if st == "norte" or st == "poty" else Color(0.1, 0.25, 0.0) if st == "timon" else Color(0.2, 0.45, 0.05)
+	return Color(total.r / 5, total.g / 5, total.b / 5)
+
 func _build_ground() -> void:
 	var size := 100.0
 	var blocks: Dictionary = {}
 	for gx in range(int(floor(Geo.MIN.x / size)) - 4, int(ceil(Geo.MAX.x / size)) + 4):
 		for gz in range(int(floor(Geo.MIN.y / size)) - 4, int(ceil(Geo.MAX.y / size)) + 4):
 			var wetb: bool = river_hash.has(Vector2i(gx, gz))
-			var n := 16 if wetb else 2
+			var n := 16 if wetb else 8
 			var key := Vector2i(floori(gx / 6.0), floori(gz / 6.0))
 			if not blocks.has(key): blocks[key] = MB.new()
 			var g: MB = blocks[key]
 			var pts: Array = []
 			var cols: Array = []
+			var corner: Array = []
+			for j in 3:
+				for i in 3:
+					corner.append(_soil(Vector2((gx + i / 2.0) * size, (gz + j / 2.0) * size)))
 			for j in n + 1:
 				for i in n + 1:
 					var p := Vector2((gx + float(i) / n) * size, (gz + float(j) / n) * size)
 					var d := river_dist(p) if wetb else 1e9
-					var st: String = Geo.bairro(p).style
-					var col := Color("9b9486") if st == "centro" else Color("7e9155") if st == "leste" else Color("ad855c") if st == "timon" else Color("76904a") if st == "norte" or st == "poty" else Color("a98d60")
+					var fx := 2.0 * i / n
+					var fz := 2.0 * j / n
+					var ix := mini(1, int(fx))
+					var iz := mini(1, int(fz))
+					var k0: int = iz * 3 + ix
+					var col: Color = (corner[k0] as Color).lerp(corner[k0 + 1], fx - ix).lerp((corner[k0 + 3] as Color).lerp(corner[k0 + 4], fx - ix), fz - iz)
 					var y := -0.05
-					if d < 10: col = Color("8c7a55") if d < 1 else Color("4f8434")
-					if d < 1: y = maxf(-5.0, -0.05 + (d - 1.0) * 0.6)
+					if d < 14: col = col.lerp(Color(1, 0, 0), clampf((14.0 - d) / 8.0, 0.0, 1.0))
+					if d < 1:
+						y = maxf(-5.0, -0.05 + (d - 1.0) * 0.6)
+						col = Color(0.3, 0, 0)
 					pts.append(Vector3(p.x, y, p.y))
-					cols.append(col.srgb_to_linear())
+					cols.append(col)
 			for j in n:
 				for i in n:
 					var a := j * (n + 1) + i
@@ -373,7 +451,8 @@ void fragment(){
 	water.position.y = -1.6
 	add_child(water)
 
-func _road_geometry(g: MB, segs: Array) -> void:
+## Tabuleiro, guarda-corpo e pilares onde a via cruza o rio.
+func _bridge_geometry(g: MB, segs: Array) -> void:
 	for seg in segs:
 		var r: Dictionary = seg[0]
 		var i: int = seg[1]
@@ -382,42 +461,26 @@ func _road_geometry(g: MB, segs: Array) -> void:
 		var l := a.distance_to(b)
 		if l < 0.1: continue
 		var u := (b - a) / l
+		var sv := Vector2(-u.y, u.x)
 		g.at(a.x, 0, a.y, atan2(-u.y, u.x))
-		var h: float = r.w / 2
-		var y: float = 0.03 + (2 - r.cls) * 0.012 + (i % 3) * 0.002
-		var strip := func(x0: float, x1: float, z: float, w: float, yy: float, col: Color, m: int) -> void:
-			g.quad(Vector3(x0, yy, z + w / 2), Vector3(x1, yy, z + w / 2), Vector3(x1, yy, z - w / 2), Vector3(x0, yy, z - w / 2), col, m)
-		strip.call(-h * 0.45, l + h * 0.45, 0.0, r.w, y, Color("4a4a50") if r.cls < 2 else Color("5c5b5c"), MB.ASPHALT)
-		var t := 3.0
-		if r.oneway:
-			while t < l - 3:
-				strip.call(t, t + 3, 0.0, 0.16, y + 0.012, Color("d8d8d0"), MB.PLAIN)
-				t += 8
-		else:
-			while t < l - 3:
-				strip.call(t, t + 3, 0.0, 0.2, y + 0.012, Color("e0ac18"), MB.PLAIN)
-				t += 5
-		for side: float in [-1.0, 1.0]:
-			strip.call(1.0, l - 1.0, side * (h - 0.35), 0.12, y + 0.012, Color("cfcfc8"), MB.PLAIN)
-		var steps := int(ceil(l / 8.0))
+		var h: float = r.w / 2 + Roads.WALK
+		var steps := int(ceil(l / 4.0))
 		for s in steps:
 			var t0 := l * s / steps
 			var t1 := l * (s + 1) / steps
 			var tm := (t0 + t1) / 2
-			var rd := river_dist(a + u * tm)
+			if river_dist(a + u * tm) >= 8: continue
 			for side: float in [-1.0, 1.0]:
-				if rd < 8:
-					g.box(tm, -0.9, side * (h + 1.1), t1 - t0, 0.95, 2.2, Color("b9b6b0"), MB.PLAIN, MB.SIDEWALK)
-					g.box(tm, 0.9, side * (h + 2.1), t1 - t0, 0.14, 0.14, Color("e8e8e8"))
-					g.box(t0, 0, side * (h + 2.1), 0.18, 1.0, 0.18, Color("d8d8d8"))
-				elif t0 > 2 and t1 < l - 2 and occ[maxi(0, _idx(a.x + u.x * tm - u.y * side * (h + 1), a.y + u.y * tm + u.x * side * (h + 1)))] == 1:
-					g.box(tm, -0.05, side * (h + 0.95), t1 - t0, 0.17, 1.7, Color("b4ada0"), MB.PLAIN, MB.SIDEWALK)
+				if road_gap(a + u * tm + sv * side * h) < 0.5: continue
+				g.box(tm, -0.9, side * h, t1 - t0, 1.0, 0.3, Color("b9b6b0"), MB.CONCRETE, MB.CONCRETE)
+				g.box(tm, 1.0, side * h, t1 - t0, 0.12, 0.14, Color("e8e8e8"))
+				g.box(t0, 0, side * h, 0.14, 1.05, 0.14, Color("d8d8d8"))
 		if river_dist(a + u * l / 2) < 2:
-			g.box(l / 2, -0.9, 0, l, 0.9, r.w, Color("8e8c88"))
-			g.cyl(l / 2, -6, 0, 1.3, 1.3, 5.2, 10, Color("a8a49c"))
+			g.box(l / 2, -0.9, 0, l, 0.88, h * 2, Color("8e8c88"), MB.CONCRETE, MB.CONCRETE)
+			g.cyl(l / 2, -6, 0, 1.3, 1.3, 5.2, 10, Color("a8a49c"), MB.CONCRETE)
 
-func _building(g: MB, b: Array) -> bool:
-	var shop := false
+## Constrói um imóvel dentro do lote e devolve o letreiro (vazio se não tiver).
+func _building(g: MB, b: Array) -> String:
 	var R := RandomNumberGenerator.new()
 	R.seed = b[5]
 	var w: float = b[1]
@@ -425,77 +488,253 @@ func _building(g: MB, b: Array) -> bool:
 	var style: String = b[4]
 	g.at(b[0].x, 0, b[0].y, b[3])
 	var pick := func(a: Array) -> Color: return Color(a[R.randi() % a.size()])
-	var commerce: float = {"centro": 0.75, "sudeste": 0.55, "leste": 0.25, "norte": 0.25, "sul": 0.3, "poty": 0.5, "timon": 0.35}[style]
-	var tower := 0.14 if style == "leste" else (0.05 if style == "centro" else 0.0)
+	var paint := ["e8e0d0", "d9c7a3", "c9b79c", "e3d3b0", "b7c4c2", "a9bfae", "d8a48f", "c98b6b", "e6e2da", "b9c3cf", "d6b36a", "f0ebe0"]
+	var roofs := ["b5653f", "a4553a", "c0734a", "8f4f38", "9c6b52"]
+	var doors := ["5d4037", "2e5d46", "37474f", "7a4a26", "455a64"]
+	var iron := Color("33373c")
+	var trim := Color("e9e5dc")
+	var commerce: float = {"centro": 0.72, "sudeste": 0.4, "leste": 0.22, "norte": 0.2, "sul": 0.22, "poty": 0.35, "timon": 0.28}.get(style, 0.0)
+	var tower := 0.14 if style == "leste" else (0.05 if style == "centro" else 0.004)
 	var roll := R.randf()
-	var trim := Color("ece8df")
+	var front := d / 2
+	var lot := R.randf()
+
+	if style == "estac":
+		g.box(0, 0, 0, w, 0.04, d, Color.WHITE, MB.ASPHALT, MB.ASPHALT)
+		var x := -w / 2 + 0.3
+		while x <= w / 2 - 0.2:
+			g.box(x, 0.04, -d * 0.18, 0.1, 0.008, d * 0.55, Color("e4e4dc"), MB.PAINT, MB.PAINT)
+			x += 2.45
+		g.box(0, 0.04, -d * 0.45, w - 0.4, 0.008, 0.1, Color("e4e4dc"), MB.PAINT, MB.PAINT)
+		return ""
+	if lot < 0.035 and style != "centro":
+		var obra := lot < 0.015
+		# terreno murado; em obra, alvenaria inacabada, areia e tijolos
+		var mc := Color("2d6a8f") if obra else Color("c3b7a3")
+		var mm := MB.PLAIN
+		for sx: float in [-1.0, 1.0]:
+			g.box(sx * (w / 2 - 0.09), 0, 0, 0.18, 1.9, d, mc, mm)
+		g.box(0, 0, -d / 2 + 0.09, w, 1.9, 0.18, mc, mm)
+		g.box(-w * 0.28, 0, front - 0.09, w * 0.44, 1.9, 0.18, mc, mm)
+		g.box(w * 0.28, 0, front - 0.09, w * 0.44, 1.9, 0.18, mc, mm)
+		g.box(0, 0, front - 0.09, w * 0.12, 1.8, 0.08, Color("5d6469"))
+		if obra:
+			for x: float in [-w * 0.3, 0.0, w * 0.3]:
+				for z: float in [-d * 0.28, d * 0.05]:
+					g.box(x, 0, z, 0.25, 3.3, 0.25, Color("b9b4ab"), MB.CONCRETE, MB.CONCRETE)
+			g.box(0, 3.3, -d * 0.115, w * 0.66, 0.22, d * 0.4, Color("b9b4ab"), MB.CONCRETE, MB.CONCRETE)
+			g.box(-w * 0.15, 0, -d * 0.28, w * 0.3, 2.2, 0.16, Color.WHITE, MB.BRICK, MB.BRICK)
+			g.cyl(w * 0.2, 0, d * 0.28, 1.3, 0.0, 0.9, 9, Color("d9b878"))
+			g.box(-w * 0.22, 0, d * 0.28, 1.4, 0.7, 0.9, Color.WHITE, MB.BRICK, MB.BRICK)
+		else:
+			for i in 9:
+				var x := R.randf_range(-w * 0.35, w * 0.35)
+				var z := R.randf_range(-d * 0.35, d * 0.3)
+				g.cyl(x, 0, z, R.randf_range(0.3, 0.8), 0.05, R.randf_range(0.3, 0.9), 6, Color("6f7f3a"))
+		return ""
+
 	if roll < tower:
-		var h := 18.0 + (R.randi() % 6) * 3.2
-		var glass := R.randf() < 0.3
-		var col: Color = Color.WHITE if glass else pick.call(["f5f0e6", "d7ccc8", "cfd8dc", "ffe0b2", "bcaaa4"])
-		g.box(0, 0, 0, w, h, d, col, MB.GLASS if glass else MB.APART)
-		g.box(0, h, 0, w + 0.3, 0.4, d + 0.3, trim)
-		g.box(0, h + 0.4, 0, w * 0.4, 2.0, d * 0.4, Color("a8b4ba"))
-		g.box(w * 0.3, h + 0.4, d * 0.3, 0.1, 3.0, 0.1, Color("555555"))
+		var h := 15.2 + (R.randi() % 6) * 3.2
+		var glass := R.randf() < 0.22
+		var col: Color = Color.WHITE if glass else pick.call(["e6e0d4", "cdbfae", "bfc8cc", "d9c3a0", "b4a49a"])
+		var accent: Color = pick.call(["7a3b2e", "35546b", "8a7a5c", "55605a"])
+		g.box(0, 0, 0, w, 3.6, d, accent, MB.COLONIAL)
+		g.box(0, 3.6, 0, w - 0.4, h - 3.6, d - 0.8, col, MB.GLASS if glass else MB.APART)
+		g.box(0, h, 0, w, 0.5, d - 0.4, trim)
+		g.box(0, h + 0.5, 0, w * 0.4, 2.0, d * 0.4, col.darkened(0.15))
+		g.box(w * 0.3, h + 0.5, d * 0.25, 0.1, 3.0, 0.1, iron)
+		g.box(-w * 0.36, 0, 0, 0.5, h, d - 0.5, accent)
 		if not glass:
-			var y := 3.2
+			var y := 6.4
 			while y < h - 1:
-				g.box(0, y, d / 2 + 0.45, w * 0.7, 0.12, 0.9, trim)
-				g.box(0, y + 0.12, d / 2 + 0.86, w * 0.7, 0.85, 0.05, Color("5b6a72"))
+				g.box(w * 0.1, y, front - 0.1, w * 0.55, 0.14, 0.9, trim)
+				g.box(w * 0.1, y + 0.14, front + 0.31, w * 0.55, 0.85, 0.06, Color("6b7a80"))
 				y += 3.2
-		g.box(0, 3.0, d / 2 + 0.8, w * 0.5, 0.25, 1.6, Color("6d6d6d"))
-	elif roll < tower + commerce:
-		shop = true
-		var two := R.randf() < 0.45
+		g.box(0, 2.9, front + 0.5, w * 0.45, 0.2, 1.2, iron)
+		return ""
+
+	if roll < tower + 0.012:
+		# escola / prédio público: bloco de dois pavimentos, pórtico e bandeira
+		var col: Color = pick.call(["e8ddc4", "d3e0d8", "e4c9a8"])
+		var band: Color = pick.call(["1f5f8b", "2e6b3f", "a33b2a"])
+		g.box(0, 0, -0.8, w, 6.6, d - 1.8, col, MB.APART)
+		g.box(0, 0, -0.8, w + 0.06, 1.1, d - 1.74, band)
+		g.hip(0, 6.6, -0.8, w + 0.6, d - 1.2, 1.5, pick.call(roofs))
+		for x: float in [-1.6, -0.55, 0.55, 1.6]:
+			g.box(x, 0, front - 1.0, 0.25, 3.2, 0.25, trim)
+		g.box(0, 3.2, front - 1.15, 4.0, 0.5, 1.3, band)
+		g.cyl(w * 0.42, 0, front - 0.6, 0.05, 0.04, 6.0, 6, Color("b0b4b8"))
+		g.box(w * 0.42 - 0.55, 5.2, front - 0.6, 1.1, 0.7, 0.04, Color("1e8a3c"))
+		return ["ESCOLA MUNICIPAL", "UNIDADE DE SAÚDE", "CRECHE MUNICIPAL"][R.randi() % 3]
+
+	if roll < tower + 0.02 and style != "centro":
+		# igreja de bairro
+		var col: Color = pick.call(["f2ede0", "cfdde8", "f0dfae"])
+		g.box(0, 0, -0.9, w * 0.62, 4.8, d - 2.0, col, MB.HOUSE)
+		g.at(b[0].x, 0, b[0].y, b[3] + PI / 2)
+		g.gable(0.9, 4.8, 0, d - 1.8, w * 0.7, 2.0, pick.call(roofs), col)
+		g.at(b[0].x, 0, b[0].y, b[3])
+		g.box(0, 0, front - 1.3, 2.2, 8.4, 2.0, col)
+		g.hip(0, 8.4, front - 1.3, 2.5, 2.3, 1.6, pick.call(roofs))
+		g.box(0, 10.0, front - 1.3, 0.12, 1.0, 0.12, iron)
+		g.box(0, 10.6, front - 1.3, 0.55, 0.12, 0.12, iron)
+		g.box(0, 0, front - 0.28, 1.2, 2.6, 0.08, pick.call(doors))
+		g.disc(0, 5.6, front - 0.28, 0.55, 12, Color("274b63"))
+		return ""
+
+	if roll < tower + 0.02 + commerce:
+		var kind := R.randf()
+		if kind < 0.16:
+			# oficina / depósito: galpão com telhado metálico e porta de enrolar
+			var col: Color = pick.call(["c8c2b4", "aeb7bd", "d6c29a"])
+			g.box(0, 0, -0.6, w, 4.2, d - 1.2, col, MB.PLAIN)
+			g.gable(0, 4.2, -0.6, w + 0.3, d - 0.9, 1.3, Color("9aa3a8"), col, MB.PLAIN)
+			g.box(-w * 0.14, 0, front - 1.15, w * 0.55, 3.2, 0.1, Color("71797f"))
+			var y := 0.2
+			while y < 3.1:
+				g.box(-w * 0.14, y, front - 1.09, w * 0.55, 0.04, 0.03, Color("565d62"))
+				y += 0.24
+			g.box(w * 0.34, 0, front - 1.15, 1.0, 2.2, 0.1, pick.call(doors))
+			g.box(0, 3.3, front - 1.12, w * 0.9, 0.62, 0.08, pick.call(["15396b", "7a1f1f", "1d5c35"]))
+			for i in 3:
+				g.cyl(w * 0.34, i * 0.22, front - 0.5, 0.36, 0.36, 0.2, 10, Color("202022"))
+			var n: String = ["OFICINA DO ZÉ", "BORRACHARIA 24H", "DEPÓSITO BOM PREÇO", "MOTO PEÇAS PARNAÍBA"][R.randi() % 4]
+			return n
+		var two := R.randf() < (0.6 if style == "centro" else 0.3)
 		var h := 7.6 if two else 4.2
-		var col: Color = pick.call(["ffcc80", "ef9a9a", "90caf9", "fff59d", "a5d6a7", "f8bbd0", "eeeeee"])
-		g.box(0, 0, 0, w, h, d, col, MB.COLONIAL if style == "centro" else MB.APART)
-		g.quad(Vector3(-w / 2, 0, d / 2 + 0.04), Vector3(w / 2, 0, d / 2 + 0.04), Vector3(w / 2, 3.9, d / 2 + 0.04), Vector3(-w / 2, 3.9, d / 2 + 0.04), col, MB.SHOP)
-		var aw: Color = pick.call(["c62828", "1e88e5", "f9a825", "2e7d32", "757575"])
-		var za := d / 2
-		g.quad(Vector3(-w * 0.48, 2.65, za + 1.35), Vector3(w * 0.48, 2.65, za + 1.35), Vector3(w * 0.48, 3.0, za), Vector3(-w * 0.48, 3.0, za), aw)
-		g.box(0, h, d / 2 - 0.1, w + 0.15, 0.7, 0.35, col.darkened(0.1))
-		g.box(0, h + 0.7, d / 2 - 0.1, w + 0.3, 0.14, 0.5, trim)
-		g.box(0, h, -0.3, w - 0.5, 0.1, d - 0.8, Color("7d756c"))
-		if two: g.box(0, 3.95, d / 2 + 0.15, w, 0.18, 0.3, trim)
-		g.box(R.randf_range(-w / 3, w / 3), h + 0.1, -d / 4, 0.9, 0.6, 0.7, Color("c9ced1"))
+		var col: Color = pick.call(paint)
+		g.box(0, 0, -0.25, w, h, d - 0.5, col, MB.COLONIAL if style == "centro" else MB.APART)
+		g.quad(Vector3(-w / 2, 0, front + 0.02), Vector3(w / 2, 0, front + 0.02), Vector3(w / 2, 3.9, front + 0.02), Vector3(-w / 2, 3.9, front + 0.02), col, MB.SHOP)
+		var aw: Color = pick.call(["9e2b25", "1f5f8b", "c98a1b", "2e6b3f", "5f6468"])
+		g.quad(Vector3(-w * 0.47, 2.62, front + 1.1), Vector3(w * 0.47, 2.62, front + 1.1), Vector3(w * 0.47, 2.98, front), Vector3(-w * 0.47, 2.98, front), aw)
+		g.box(0, h, front - 0.1, w + 0.1, 0.75, 0.3, col.darkened(0.08))
+		g.box(0, h + 0.75, front - 0.1, w + 0.25, 0.12, 0.45, trim)
+		for sx: float in [-1.0, 1.0]:
+			g.box(sx * (w / 2 - 0.1), h, -0.25, 0.2, 0.45, d - 0.5, col.darkened(0.08))
+		g.box(0, h, -0.3, w - 0.4, 0.08, d - 0.7, Color("8a8378"), MB.CONCRETE, MB.CONCRETE)
+		if two:
+			g.box(0, 3.95, front + 0.1, w, 0.16, 0.35, trim)
+			if R.randf() < 0.45:
+				g.box(0, 4.1, front + 0.55, w * 0.8, 0.1, 0.9, trim)
+				var x := -w * 0.4
+				while x <= w * 0.4:
+					g.box(x, 4.2, front + 0.96, 0.05, 0.8, 0.05, iron)
+					x += 0.3
+				g.box(0, 5.0, front + 0.96, w * 0.8, 0.06, 0.08, iron)
+		g.box(R.randf_range(-w / 3, w / 3), h + 0.08, -d / 4, 0.9, 0.55, 0.7, Color("c9ced1"))
+		if kind > 0.82:
+			# restaurante com mesas na frente
+			for x: float in [-w * 0.3, w * 0.3]:
+				g.cyl(x, 0, front + 0.75, 0.04, 0.04, 0.75, 5, iron)
+				g.cyl(x, 0.75, front + 0.75, 0.42, 0.42, 0.05, 9, Color("d9d4c8"))
+				for o: float in [-0.65, 0.65]:
+					g.box(x + o, 0, front + 0.75, 0.36, 0.45, 0.36, Color("b23a2e"))
+			return ["LANCHONETE DO POTI", "PANELADA DA HORA", "SORVETERIA CALOR", "PADARIA PÃO QUENTE"][R.randi() % 4]
+		return SHOP_NAMES[R.randi() % SHOP_NAMES.size()]
+
+	# ── residências ──
+	var col: Color = pick.call(paint)
+	var type := R.randf()
+	var rich := style == "leste"
+	var brick := (style == "sul" or style == "timon" or style == "norte") and R.randf() < 0.14
+	var wall := MB.BRICK if brick else MB.HOUSE
+	var hw := w - 0.9
+	var hd := d - 3.0
+	var cz := -(d - hd) / 2 + 0.3
+	var hf := cz + hd / 2
+	var h := 3.3
+	var door_x := -hw * 0.22
+	if type < (0.3 if rich else 0.08):
+		# casa moderna: platibanda, pedra na fachada e garagem
+		h = 3.6
+		g.box(0, 0, cz, hw, h, hd, col, wall)
+		g.box(0, h, cz, hw + 0.2, 0.7, hd + 0.2, col.darkened(0.06))
+		g.box(-hw * 0.28, 0, hf + 0.03, hw * 0.3, h, 0.08, Color("cfc4b2"), MB.STONE)
+		g.box(hw * 0.25, 0, hf + 0.05, hw * 0.42, 2.4, 0.08, Color("6b6f73"))
+		door_x = -hw * 0.05
+	elif type < (0.55 if rich else 0.2):
+		# sobrado com sacada
+		h = 6.4
+		g.box(0, 0, cz, hw, h, hd, col, wall)
+		g.hip(0, h, cz, hw + 0.7, hd + 0.7, 1.6, pick.call(roofs))
+		g.box(0, 3.2, hf + 0.45, hw * 0.75, 0.14, 0.9, trim)
+		var x := -hw * 0.37
+		while x <= hw * 0.37:
+			g.box(x, 3.34, hf + 0.86, 0.05, 0.85, 0.05, iron)
+			x += 0.3
+		g.box(0, 4.16, hf + 0.86, hw * 0.75, 0.06, 0.08, iron)
+	elif type < 0.62:
+		# casa popular de duas águas
+		g.box(0, 0, cz, hw, h, hd, col, wall)
+		if R.randf() < 0.5:
+			g.gable(0, h, cz, hw + 0.5, hd + 0.8, 1.6, pick.call(roofs), col)
+		else:
+			g.at(b[0].x, 0, b[0].y, b[3] + PI / 2)
+			g.gable(-cz, h, 0, hd + 0.6, hw + 0.6, 1.7, pick.call(roofs), col)
+			g.at(b[0].x, 0, b[0].y, b[3])
 	else:
-		var h := 6.4 if style == "leste" and R.randf() < 0.4 else 3.3
-		var col: Color = pick.call(["fff3e0", "ffe082", "80cbc4", "ffab91", "b39ddb", "c5e1a5", "81d4fa", "fafafa", "e6b8a2"])
-		var hw := w * 0.92
-		var hd := d * 0.68
-		var cz := -(d - hd) / 2
-		var brick := (style == "sul" or style == "timon" or style == "norte") and R.randf() < 0.14
-		g.box(0, 0, cz, hw, h, hd, col, MB.BRICK if brick else MB.HOUSE)
-		g.hip(0, h, cz, hw + 0.8, hd + 0.8, 1.7, pick.call(["c1532f", "b34a2a", "d0704a", "9e4a32"]))
-		var front := cz + hd / 2
-		g.box(-hw * 0.22, 0, front + 0.06, 1.1, 2.2, 0.1, pick.call(["5d4037", "2e5d46", "37474f", "8d5524"]))
-		g.box(0, 0, front + 0.6, hw, 0.12, 1.2, Color("9a948a"), MB.PLAIN, MB.SIDEWALK)
-		if (style == "sul" or style == "leste" or R.randf() < 0.3) and d > 7.5:
-			var z := d / 2 - 0.15
-			g.box(-w * 0.3, 0, z, w * 0.4, 2.1, 0.18, col.darkened(0.12))
-			g.box(w * 0.42, 0, z, w * 0.16, 2.1, 0.18, col.darkened(0.12))
-			var x := -w * 0.1
-			while x < w * 0.34:
-				g.box(x, 0.1, z, 0.07, 1.9, 0.07, Color("30343a"))
-				x += 0.22
-			g.box(w * 0.12, 1.95, z, w * 0.46, 0.08, 0.1, Color("30343a"))
-		if R.randf() < 0.35:
-			g.cyl(hw * 0.25, h + 0.7, cz - 1.0, 0.65, 0.78, 1.1, 10, Color("1e6fd0"))
-	if style == "poty" and R.randf() < 0.6:
+		# casa com varanda
+		hd -= 1.3
+		cz -= 0.65
+		hf = cz + hd / 2
+		g.box(0, 0, cz, hw, h, hd, col, wall)
+		g.hip(0, h, cz, hw + 0.8, hd + 0.8, 1.7, pick.call(roofs))
+		g.quad(Vector3(-hw / 2, 2.6, hf + 1.5), Vector3(hw / 2, 2.6, hf + 1.5), Vector3(hw / 2, 3.15, hf), Vector3(-hw / 2, 3.15, hf), pick.call(roofs), MB.ROOF)
+		for x: float in [-hw / 2 + 0.15, 0.0, hw / 2 - 0.15]:
+			g.box(x, 0, hf + 1.4, 0.18, 2.62, 0.18, trim)
+		g.box(0, 0, hf + 0.75, hw, 0.14, 1.5, Color("b08a6a"), MB.STONE, MB.STONE)
+	g.box(door_x, 0, hf + 0.06, 1.05, 2.25, 0.08, pick.call(doors))
+	g.box(door_x, 2.25, hf + 0.06, 1.25, 0.1, 0.12, trim)
+	if R.randf() < 0.4:
+		g.box(hw / 2 + 0.06, 0.9, cz, 0.3, 0.45, 0.7, Color("cfd3d6"))
+	if R.randf() < 0.35:
+		g.cyl(hw * 0.25, h + 0.7, cz - 1.0, 0.65, 0.78, 1.1, 10, Color("2a6fb8"))
+	if type >= 0.3 and R.randf() < 0.7 or rich:
+		# muro com portão
+		var z := front - 0.12
+		var mh := 2.3 if rich else 1.8
+		var mc := col.darkened(0.1) if not brick else Color("b0705a")
+		g.box(-w * 0.33, 0, z, w * 0.34, mh, 0.18, mc, wall if brick else MB.PLAIN)
+		g.box(w * 0.42, 0, z, w * 0.16, mh, 0.18, mc, wall if brick else MB.PLAIN)
+		g.box(-w / 2 + 0.09, 0, (hf + z) / 2, 0.18, mh, z - hf, mc)
+		var x := -w * 0.14
+		while x < w * 0.33:
+			g.box(x, 0.12, z, 0.06, mh - 0.3, 0.06, iron)
+			x += 0.2
+		g.box(w * 0.09, mh - 0.2, z, w * 0.5, 0.08, 0.09, iron)
+		g.box(w * 0.09, 0.12, z, w * 0.5, 0.08, 0.09, iron)
+	if style == "poty" and R.randf() < 0.5:
 		for i in 3:
 			var x := -w / 3 + i * w / 3
-			g.cyl(x, 0, d / 2 + 0.9, 0.25, 0.5, 0.5, 9, Color("b5562f"))
-			g.cyl(x, 0.5, d / 2 + 0.9, 0.5, 0.18, 0.6, 9, Color("c9673a"))
-	return shop
+			g.cyl(x, 0, front - 0.6, 0.25, 0.45, 0.45, 9, Color("b5562f"))
+			g.cyl(x, 0.45, front - 0.6, 0.45, 0.18, 0.55, 9, Color("c9673a"))
+	return ""
 
-func _make_chunk(k: Vector2i) -> void:
-	var root := Node3D.new()
+func _ground_layer(k: Vector2i) -> MB:
+	var g := MB.new()
+	roadnet.surface(g, k)
+	roadnet.markings(g, k)
+	return g
+
+## Parte pesada do bloco (só dados): pode rodar fora da thread principal.
+func _heavy(k: Vector2i) -> Dictionary:
 	var main := MB.new()
-	var rd := MB.new()
-	_road_geometry(rd, road_segs.get(k, []))
+	var bridge := MB.new()
+	var names: Array = []
+	_bridge_geometry(bridge, road_segs.get(k, []))
 	for b in buildings.get(k, []):
-		if _building(main, b): _sign(root, b, b[5])
+		var n := _building(main, b)
+		if n != "": names.append([b, n])
+	return {"ground": _ground_layer(k), "main": main, "bridge": bridge, "names": names}
+
+func _attach(root: Node3D, h: Dictionary) -> void:
+	if not h.main.is_empty(): h.main.instance(mat, root)
+	if not h.bridge.is_empty(): h.bridge.instance(mat, root, false)
+	if not h.ground.is_empty(): h.ground.instance(mat, root, false)
+	for n in h.names: _sign(root, n[0], n[1])
+
+func _make_chunk(k: Vector2i, threaded := false) -> void:
+	var root := Node3D.new()
 	var detail := MB.new()
 	var pools := PackedVector3Array()
 	for l in lamps.get(k, []):
@@ -504,8 +743,15 @@ func _make_chunk(k: Vector2i) -> void:
 		detail.box(0, 5.95, -0.7, 0.1, 0.1, 1.5, Color("77797c"))
 		detail.box(0, 5.8, -1.45, 0.4, 0.2, 0.7, Color("fff0c0"), MB.LAMP, MB.PLAIN)
 		pools.append(detail.xf * Vector3(0, 0.16, -2.0))
-	if not main.is_empty(): main.instance(mat, root)
-	if not rd.is_empty(): rd.instance(mat, root, false)
+	roadnet.sign_geometry(detail, root, k)
+	for pr in props.get(k, []):
+		_prop(detail, pr)
+	if threaded:
+		var box: Array = []
+		var id := WorkerThreadPool.add_task(func(): box.append(_heavy(k)))
+		pending[k] = [id, box]
+	else:
+		_attach(root, _heavy(k))
 	if not detail.is_empty():
 		var mi := detail.instance(mat, root, false)
 		mi.visibility_range_end = 260.0
@@ -559,10 +805,41 @@ func _tree_batch(root: Node3D, mesh: Mesh, base: float, list: Array, center: Vec
 	if begin > 0.0: mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	root.add_child(mi)
 
+func _prop(g: MB, pr: Array) -> void:
+	g.at(pr[0].x, 0, pr[0].y, pr[1])
+	var y := Roads.Y_WALK
+	match pr[2]:
+		"parada":
+			# abrigo aberto para o lado da pista (+z local)
+			for x: float in [-1.4, 1.4]:
+				g.cyl(x, y, -0.35, 0.05, 0.05, 2.45, 6, Color("5d6469"))
+			g.box(0, 2.5, -0.05, 3.3, 0.1, 1.3, Color("1f5f8b"))
+			g.box(0, 0.75, -0.42, 2.8, 1.35, 0.05, Color("9fc3d4"))
+			g.box(0, 0.48, -0.15, 2.3, 0.08, 0.4, Color("8a5a36"))
+			for x: float in [-0.9, 0.9]:
+				g.box(x, y, -0.15, 0.08, 0.4, 0.3, Color("3a3d40"))
+			g.cyl(1.75, y, 0.1, 0.035, 0.035, 2.3, 6, Color("8b8f93"))
+			g.box(1.75, 2.3, 0.1, 0.45, 0.45, 0.05, Color("f2c200"))
+		"lixeira":
+			g.cyl(0, y, 0, 0.05, 0.05, 0.6, 6, Color("555a5e"))
+			g.cyl(0, y + 0.4, 0, 0.22, 0.27, 0.6, 9, Color("2e6b3f"))
+		"caixa":
+			g.box(0, y, 0, 0.7, 1.1, 0.45, Color("8d949a"), MB.CONCRETE, MB.CONCRETE)
+			g.box(0, y + 1.1, 0, 0.78, 0.07, 0.52, Color("6f757a"))
+		"banco":
+			g.box(0, y + 0.4, 0, 1.6, 0.07, 0.45, Color("8a5a36"))
+			g.box(0, y + 0.5, -0.22, 1.6, 0.4, 0.06, Color("8a5a36"))
+			for x: float in [-0.65, 0.65]:
+				g.box(x, y, 0, 0.1, 0.4, 0.4, Color("3a3d40"))
+		"orelhao":
+			g.cyl(0, y, 0, 0.05, 0.05, 1.3, 6, Color("8b8f93"))
+			g.cyl(0, y + 1.25, 0, 0.3, 0.52, 0.45, 10, Color("e85d04"))
+			g.cyl(0, y + 1.7, 0, 0.52, 0.12, 0.4, 10, Color("e85d04"))
+
 ## Letreiro legível nas lojas (visível só de perto).
-func _sign(root: Node3D, b: Array, R: int) -> void:
+func _sign(root: Node3D, b: Array, text: String) -> void:
 	var l := Label3D.new()
-	l.text = SHOP_NAMES[R % SHOP_NAMES.size()]
+	l.text = text
 	var front := Vector3(sin(b[3]), 0, cos(b[3]))
 	l.position = Vector3(b[0].x, 3.38, b[0].y) + front * (b[2] / 2 + 0.12)
 	l.rotation.y = b[3]
@@ -574,8 +851,20 @@ func _sign(root: Node3D, b: Array, R: int) -> void:
 	l.visibility_range_end = 45.0
 	root.add_child(l)
 
+func _collect(wait := false) -> void:
+	for k in pending.keys():
+		var t: Array = pending[k]
+		if not wait and not WorkerThreadPool.is_task_completed(t[0]): continue
+		WorkerThreadPool.wait_for_task_completion(t[0])
+		pending.erase(k)
+		if chunks.has(k): _attach(chunks[k], t[1][0])
+
+func _exit_tree() -> void:
+	_collect(true)
+
 ## Carrega blocos perto do jogador e libera os distantes.
 func stream(p: Vector2, budget := 1) -> void:
+	_collect(budget > 4)
 	var c := Vector2i((p / CH).floor())
 	var n := int(ceil(view_dist / CH))
 	var missing: Array = []
@@ -586,8 +875,8 @@ func stream(p: Vector2, budget := 1) -> void:
 			if d < view_dist + CH * 0.5 and not chunks.has(k): missing.append([d, k])
 	missing.sort_custom(func(a, b): return a[0] < b[0])
 	for m in missing.slice(0, budget):
-		_make_chunk(m[1])
+		_make_chunk(m[1], budget <= 4 and m[0] > CH)
 	for k in chunks.keys():
-		if ((Vector2(k) + Vector2(0.5, 0.5)) * CH).distance_to(p) > view_dist + CH * 1.3:
+		if ((Vector2(k) + Vector2(0.5, 0.5)) * CH).distance_to(p) > view_dist + CH * 1.3 and not pending.has(k):
 			chunks[k].queue_free()
 			chunks.erase(k)

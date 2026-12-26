@@ -13,6 +13,8 @@ var max_peds := 14
 var acc := 0.0
 var serial := 0
 var light_mats: Array = []
+var signal_hash: Dictionary = {}
+var poles: Array = []
 var on_horn: Callable
 var rng := RandomNumberGenerator.new()
 
@@ -52,40 +54,68 @@ func setup(w: World) -> void:
 	for i in nodes.size():
 		astar.add_point(i, nodes[i].p)
 		world._push(node_hash, Vector2i((nodes[i].p / 100.0).floor()), i)
-	var lights: Array = []
 	for i in nodes.size():
-		var n: Dictionary = nodes[i]
-		for e in n.adj:
+		for e in nodes[i].adj:
 			if not astar.are_points_connected(i, e.to): astar.connect_points(i, e.to)
-		var big: int = n.adj.filter(func(e): return e.road.cls <= 1).size()
-		if n.adj.size() >= 3 and big >= 2 and not lights.any(func(p): return p.distance_to(n.p) < 75):
-			n.light = true
-			lights.append(n.p)
 	_build_lights()
 
+## Um semáforo por aproximação que chega ao cruzamento, na calçada à direita,
+## com as lentes viradas para quem vem.
 func _build_lights() -> void:
 	var pole := MB.new()
-	var heads := [MB.new(), MB.new()]
+	var lens: Array = []
+	var colors := [Color("ff2a20"), Color("ffc400"), Color("00e05a")]
 	for g in 2:
-		var m := StandardMaterial3D.new()
-		m.emission_enabled = true
-		m.emission_energy_multiplier = 1.8
-		light_mats.append(m)
-	for n in nodes:
-		if not n.light: continue
-		for e in n.adj.slice(0, 4):
-			var o: Vector2 = nodes[e.to].p
-			var d: Vector2 = (o - n.p) / e.len
-			var p: Vector2 = n.p + d * minf(e.len, 7.0) + Vector2(-d.y, d.x) * (e.road.w / 2 + 1.0)
-			pole.at(p.x, 0, p.y)
-			pole.cyl(0, 0, 0, 0.11, 0.08, 4.4, 6, Color("2f3136"))
-			pole.box(0, 4.2, 0, 0.42, 0.9, 0.42, Color("1b1c1f"))
-			var h: MB = heads[0 if absf(d.x) > absf(d.y) else 1]
-			h.at(p.x, 0, p.y)
-			h.box(0, 4.5, 0, 0.46, 0.3, 0.46, Color.WHITE)
+		for c in 3:
+			var m := StandardMaterial3D.new()
+			m.albedo_color = colors[c]
+			m.emission = colors[c]
+			m.emission_energy_multiplier = 2.2
+			light_mats.append(m)
+			lens.append(MB.new())
+	var dark := Color("26292d")
+	for j: Dictionary in world.roadnet.junctions:
+		if not j.signal: continue
+		for arm: Dictionary in j.arms:
+			if not arm.inc: continue
+			var d: Vector2 = arm.dir
+			var right := Vector2(d.y, -d.x)
+			var spot := Vector2.INF
+			for back: float in [4.4, 3.4, 5.6, 7.0]:
+				for off: float in [0.6, 1.1, 1.7]:
+					var p: Vector2 = arm.pos + d * back + right * (arm.w / 2 + off)
+					if spot == Vector2.INF and world.road_gap(p) >= 0.4 and world.collide(p, 0.3) == Vector2.ZERO and not poles.any(func(q): return q.distance_to(p) < 3.0):
+						spot = p
+			if spot == Vector2.INF: continue
+			var group := 0 if absf(d.dot(j.axis)) > 0.7 else 1
+			var yaw := atan2(d.x, d.y)
+			poles.append(spot)
+			var stop: Vector2 = arm.pos + d * 4.0 + (Vector2.ZERO if arm.oneway else right * arm.w / 4)
+			world._push(signal_hash, Vector2i((stop / 50.0).floor()), {"stop": stop, "dir": d, "w": arm.w if arm.oneway else arm.w / 2, "group": group})
+			pole.at(spot.x, 0, spot.y, yaw)
+			pole.cyl(0, 0, 0, 0.12, 0.09, 5.6, 8, Color("3b3f45"))
+			# braço sobre a pista (+x local = esquerda de quem chega)
+			var over: float = arm.w / 4 + (spot - arm.pos).dot(right) - arm.w / 2 + 0.4
+			var side := signf(Vector3(-right.x, 0, -right.y).dot(Basis(Vector3.UP, yaw).x))
+			pole.box(side * over / 2, 5.45, 0, over, 0.1, 0.1, Color("3b3f45"))
+			for head: Vector2 in [Vector2(0, 3.55), Vector2(side * over, 4.45)]:
+				pole.box(head.x, head.y, 0.02, 0.36, 1.02, 0.22, dark)
+				for c in 3:
+					var y: float = head.y + 0.83 - c * 0.32
+					pole.box(head.x, y + 0.13, 0.16, 0.34, 0.04, 0.14, dark)
+					pole.disc(head.x, y, 0.133, 0.125, 10, Color("14100e"))
+					var m: MB = lens[group * 3 + c]
+					m.xf = pole.xf
+					m.disc(head.x, y, 0.138, 0.12, 10, colors[c])
 	if not pole.is_empty(): pole.instance(world.mat, self, false)
-	for g in 2:
-		if not heads[g].is_empty(): heads[g].instance(light_mats[g], self, false)
+	var off_mat := StandardMaterial3D.new()
+	off_mat.albedo_color = Color("2a2220")
+	for i in 6:
+		if lens[i].is_empty(): continue
+		var mi: MeshInstance3D = lens[i].instance(light_mats[i], self, false)
+		mi.set_meta("off", off_mat)
+		mi.add_to_group("lens%d" % i)
+		light_mats[i].set_meta("mesh", mi)
 
 func light_state(time: float, group: int) -> String:
 	var t := fmod(time + group * 12.0, 24.0)
@@ -244,10 +274,11 @@ func gawk(at: Vector2) -> void:
 func update(dt: float, time: float, hour: float, player: Vector2, player_car: Vehicle, rain: float) -> void:
 	var dens := density(hour)
 	for g in 2:
-		var st := light_state(time, g)
-		var col := Color("00e05a") if st == "g" else (Color("ffc400") if st == "y" else Color("ff2020"))
-		light_mats[g].albedo_color = col
-		light_mats[g].emission = col
+		var on: int = {"r": 0, "y": 1, "g": 2}[light_state(time, g)]
+		for c in 3:
+			var m: StandardMaterial3D = light_mats[g * 3 + c]
+			m.emission_enabled = c == on
+			m.albedo_color = m.emission if c == on else Color(m.emission, 1.0).darkened(0.8)
 	acc += dt
 	if acc > 0.3:
 		acc = 0.0
@@ -260,7 +291,7 @@ func update(dt: float, time: float, hour: float, player: Vector2, player_car: Ve
 			if sp.distance_to(player) < 70.0 and hour > 6.0 and hour < 23.0 and not peds.any(func(p): return p.spot == s):
 				for i in mini(4, max_peds / 3):
 					var q := sp + Vector2.from_angle(TAU * (i / 2) / 3.0 + s) * 4.0 + Vector2((i % 2) * 1.1, 0)
-					if not world.blocked(q):
+					if not world.blocked(q) and world.road_gap(q) > 0.8:
 						var p := add_ped(q, "talk")
 						p.spot = s
 						p.h = PI / 2 if i % 2 == 0 else -PI / 2
@@ -282,13 +313,22 @@ func _drive(c: Vehicle, dt: float, time: float, player: Vector2, player_car: Veh
 		var target: float = (14.0 if e.road.cls == 0 else 11.5 if e.road.cls == 1 else 8.5) * (1.18 if c.spec.moto else 1.0)
 		if c.type in ["onibus", "caminhao"]: target *= 0.75
 		if rain > 0.3: target *= 0.75
-		var b: Dictionary = nodes[c.to]
-		var remain: float = e.len - c.t
-		if b.light and remain < 17.0 and remain > 4.0:
-			var a: Vector2 = nodes[c.from].p
-			var st := light_state(time, 0 if absf(b.p.x - a.x) > absf(b.p.y - a.y) else 1)
-			if st == "r" or (st == "y" and remain > 9.0): target = maxf(0.0, (remain - 6.0) * 1.2)
 		var f := Vector2(sin(c.h), cos(c.h))
+		# semáforo: parar na linha de retenção
+		var cell := Vector2i((c.pos / 50.0).floor())
+		for x in range(-1, 2):
+			for y in range(-1, 2):
+				for sg: Dictionary in signal_hash.get(cell + Vector2i(x, y), []):
+					if f.dot(-sg.dir) < 0.75: continue
+					var rel: Vector2 = sg.stop - c.pos
+					var ahead: float = rel.dot(f) - c.spec.len / 2
+					if ahead < -0.8 or ahead > 20.0 or absf(rel.cross(f)) > sg.w / 2 + 0.6: continue
+					var st := light_state(time, sg.group)
+					if st == "r" or (st == "y" and ahead > 6.0): target = minf(target, maxf(0.0, (ahead - 0.4) * 1.2))
+		# lombada: passar devagar
+		for bp: Array in world.roadnet.bumps.get(Vector2i((c.pos / World.CH).floor()), []):
+			var rel: Vector2 = bp[0] - c.pos
+			if rel.dot(f) > 0.0 and rel.dot(f) < 11.0 and absf(rel.cross(f)) < bp[2] / 2: target = minf(target, 4.0)
 		var look: float = 4.0 + c.speed * 0.9 + c.spec.len / 2
 		for o in cars:
 			if o == c: continue

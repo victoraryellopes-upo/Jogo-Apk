@@ -1,6 +1,6 @@
 class_name MB
 ## Construtor de malhas mescladas (cor, UV em metros e tipo de material em UV2).
-enum {PLAIN, ASPHALT, SIDEWALK, HOUSE, COLONIAL, APART, GLASS, BRICK, ROOF, SHOP, LAMP, GROUND}
+enum {PLAIN, ASPHALT, SIDEWALK, HOUSE, COLONIAL, APART, GLASS, BRICK, ROOF, SHOP, LAMP, GROUND, CONCRETE, STONE, GRASS, PAINT}
 
 var v := PackedVector3Array()
 var n := PackedVector3Array()
@@ -71,6 +71,27 @@ func hip(x: float, y: float, z: float, w: float, d: float, h: float, col: Color)
 	quad(e, f, r0, r1, col, ROOF)
 	tri(b, e, r1, col, ROOF, Vector2(0, 0), Vector2(d, 0), Vector2(d / 2, h * 1.5))
 	tri(f, a, r0, col, ROOF, Vector2(0, 0), Vector2(d, 0), Vector2(d / 2, h * 1.5))
+
+## Disco vertical voltado para +z (placas e lentes).
+func disc(x: float, y: float, z: float, r: float, seg: int, col: Color, m := PLAIN) -> void:
+	var off := PI / 8 if seg == 8 else (PI / 2 if seg == 4 else 0.0)
+	for i in seg:
+		var a0 := TAU * i / seg + off
+		var a1 := TAU * (i + 1) / seg + off
+		tri(Vector3(x, y, z), Vector3(x + cos(a0) * r, y + sin(a0) * r, z), Vector3(x + cos(a1) * r, y + sin(a1) * r, z), col, m)
+
+## Telhado de duas águas (cumeeira em x) com as empenas na cor da parede.
+func gable(x: float, y: float, z: float, w: float, d: float, h: float, col: Color, wall: Color, m := ROOF) -> void:
+	var a := Vector3(x - w / 2, y, z + d / 2)
+	var b := Vector3(x + w / 2, y, z + d / 2)
+	var e := Vector3(x + w / 2, y, z - d / 2)
+	var f := Vector3(x - w / 2, y, z - d / 2)
+	var r0 := Vector3(x - w / 2, y + h, z)
+	var r1 := Vector3(x + w / 2, y + h, z)
+	quad(a, b, r1, r0, col, m)
+	quad(e, f, r0, r1, col, m)
+	tri(b, e, r1, wall)
+	tri(f, a, r0, wall)
 
 ## Viga fina entre dois pontos (cabos, treliças).
 func beam(a: Vector3, b: Vector3, r: float, col: Color, m := PLAIN) -> void:
