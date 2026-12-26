@@ -1,0 +1,17 @@
+@import "tailwindcss";
+
+@custom-variant short (@media (max-height: 460px));
+
+html,
+body {
+  margin: 0;
+  overscroll-behavior: none;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.overflow-y-auto {
+  touch-action: pan-y;
+}
