@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://cuijgnm2i6i6f"
-path="res://.godot/imported/AnimationLibrary_Godot_Standard.gltf-9f8a500d8d61161a9f4d8aafca6b81ab.scn"
+uid="uid://doenatnuow3dg"
+path="res://.godot/imported/Hair_Buns.gltf-55edd12b920d72b6f2571035cc787d44.scn"
 
 [deps]
 
-source_file="res://assets/anim/AnimationLibrary_Godot_Standard.gltf"
-dest_files=["res://.godot/imported/AnimationLibrary_Godot_Standard.gltf-9f8a500d8d61161a9f4d8aafca6b81ab.scn"]
+source_file="res://assets/chars/Hair_Buns.gltf"
+dest_files=["res://.godot/imported/Hair_Buns.gltf-55edd12b920d72b6f2571035cc787d44.scn"]
 
 [params]
 

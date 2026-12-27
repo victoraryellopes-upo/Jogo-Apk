@@ -189,7 +189,7 @@ func spawn_car(p: Vector2, minr: float, maxr: float, forced := "") -> Vehicle:
 	var r := rng.randf()
 	var type := forced
 	if type == "":
-		type = "hatch" if r < 0.22 else "sedan" if r < 0.35 else "picape" if r < 0.44 else "moto" if r < (0.66 if style in ["centro", "leste"] else 0.72) else "mototaxi" if r < 0.79 else "onibus" if r < 0.87 else "taxi" if r < 0.93 else "caminhao"
+		type = "hatch" if r < 0.22 else "sedan" if r < 0.33 else "suv" if r < 0.39 else "picape" if r < 0.44 else "moto" if r < (0.66 if style in ["centro", "leste"] else 0.72) else "mototaxi" if r < 0.79 else "onibus" if r < 0.87 else "taxi" if r < 0.93 else "caminhao"
 	var t: float = rng.randf() * e.len
 	var at: Vector2 = nodes[from].p.lerp(nodes[e.to].p, t / e.len)
 	for o in cars:
@@ -266,7 +266,7 @@ func scare(at: Vector2, r: float) -> void:
 func gawk(at: Vector2) -> void:
 	for p in peds:
 		var d: float = p.pos.distance_to(at)
-		if (p.state == "walk" or p.state == "stand") and d < 25.0 and d > 3.0:
+		if (p.state == "walk" or p.state == "stand") and d < 25.0 and d > 3.0 and world.road_gap(p.pos) > 0.3:
 			p.state = "gawk"
 			p.timer = rng.randf_range(4, 8)
 			p.look_at = at
@@ -425,7 +425,7 @@ func _walk(p: Ped, dt: float, player: Vector2) -> void:
 				var dir := tg - p.pos
 				p.h = atan2(dir.x, dir.y)
 				v = p.speed
-				if rng.randf() < dt * 0.012:
+				if rng.randf() < dt * 0.012 and world.road_gap(p.pos) > 0.3:
 					p.state = "stand"
 					p.timer = rng.randf_range(3, 9)
 		"flee":

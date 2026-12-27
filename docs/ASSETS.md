@@ -24,4 +24,11 @@ Usados os mapas Color, NormalGL e Roughness em 1K, reduzidos para 512 px e compr
 | Stylized Nature MegaKit, árvores (Quaternius) | CC0 |
 | Vias e rios (© colaboradores do OpenStreetMap) | ODbL |
 
-Nenhum modelo de personagem ou veículo foi trocado nesta etapa.
+## Etapa 2.1: personagens e veículos
+| Recurso | Licença | Origem |
+|---|---|---|
+| Universal Base Characters (Quaternius): corpos e cabelos, texturas reduzidas | CC0 | [página oficial](https://quaternius.com/packs/universalbasecharacters.html); baixado de um [espelho no GitHub](https://github.com/pezomarko/gamengine/releases/tag/art-sources-1) |
+| Universal Animation Library (Quaternius), arquivo `assets/chars/ual.glb` | CC0 | mesmo espelho |
+| Veículos | código próprio | `scripts/vehicle.gd` |
+
+Avaliado e descartado: [rally-cars-low-poly-3d-models](https://github.com/kayquer/rally-cars-low-poly-3d-models) (CC0), por ter o estilo quadrado que se queria remover.

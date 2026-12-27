@@ -131,6 +131,7 @@ func start(fresh: bool, q: int) -> void:
 	sfx = Sfx.new()
 	add_child(sfx)
 	_environment()
+	Human.prewarm()
 	human = Human.new().setup(s.outfit)
 	add_child(human)
 	pos = Vector2(s.x, s.z)
