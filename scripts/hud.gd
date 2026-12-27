@@ -33,6 +33,9 @@ func setup(g: Game) -> void:
 		game.sensitivity = c.get_value("ui", "sens", 1.0)
 		show_fps = c.get_value("ui", "fps", false)
 		game.sfx.enabled = c.get_value("ui", "sound", true)
+		game.auto_res = c.get_value("ui", "auto_res", true)
+		game.fps_cap = c.get_value("ui", "fps_cap", 60)
+	game.set_fps_cap(game.fps_cap)
 	game.toast.connect(func(t):
 		toast_text = t
 		toast_t = 3.8)
@@ -45,6 +48,8 @@ func save_cfg() -> void:
 	c.set_value("ui", "fps", show_fps)
 	c.set_value("ui", "sound", game.sfx.enabled)
 	c.set_value("ui", "quality", game.quality)
+	c.set_value("ui", "auto_res", game.auto_res)
+	c.set_value("ui", "fps_cap", game.fps_cap)
 	c.save(CFG)
 
 func to_map(p: Vector2) -> Vector2:
@@ -306,7 +311,15 @@ func open_pause() -> void:
 		game.sfx.enabled = not game.sfx.enabled
 		save_cfg()
 		open_pause()))
-	e.append(_button("Mostrar FPS: " + ("sim" if show_fps else "não"), func():
+	e.append(_button("Resolução automática: " + ("sim" if game.auto_res else "não"), func():
+		game.auto_res = not game.auto_res
+		save_cfg()
+		open_pause()))
+	e.append(_button("Limite de quadros: %d" % game.fps_cap, func():
+		game.set_fps_cap(30 if game.fps_cap == 60 else 60)
+		save_cfg()
+		open_pause()))
+	e.append(_button("Medidor de desempenho: " + ("sim" if show_fps else "não"), func():
 		show_fps = not show_fps
 		save_cfg()
 		open_pause()))
@@ -422,6 +435,22 @@ func _minimap() -> void:
 	draw_set_transform(Vector2.ZERO, 0, Vector2.ONE)
 	draw_arc(c, r, 0, TAU, 48, Color("f9a825"), 2.5)
 
+## Painel de desempenho, para descobrir o gargalo no próprio celular.
+func _monitor() -> void:
+	var m := func(id: int) -> float: return Performance.get_monitor(id)
+	var vp := get_viewport().get_viewport_rid()
+	RenderingServer.viewport_set_measure_render_time(vp, true)
+	var fps := Engine.get_frames_per_second()
+	var lines := [
+		"%d FPS · quadro %.1f ms · resolução 3D %d%%" % [fps, 1000.0 / maxf(1.0, fps), roundi(game.res_scale * 100)],
+		"lógica %.1f ms · desenho (CPU) %.1f ms" % [m.call(Performance.TIME_PROCESS) * 1000.0, RenderingServer.viewport_get_measured_render_time_cpu(vp)],
+		"%d desenhos · %d mil triângulos · %d objetos" % [m.call(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME), m.call(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME) / 1000, m.call(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)],
+		"vídeo %d MB · nós %d" % [m.call(Performance.RENDER_VIDEO_MEM_USED) / 1048576, m.call(Performance.OBJECT_NODE_COUNT)],
+		"%d veículos · %d pessoas · %d blocos" % [game.traffic.cars.size(), game.traffic.peds.size(), game.world.chunks.size()],
+	]
+	for i in lines.size():
+		_text(Vector2(20, 284 + i * 22), lines[i], 16, Color("b2ff59"))
+
 func _draw_big_map() -> void:
 	draw_rect(Rect2(Vector2.ZERO, size), Color(0.03, 0.05, 0.04, 0.97))
 	var k := _map_scale()
@@ -481,7 +510,7 @@ func _draw() -> void:
 		var c := game.car
 		_text(Vector2(w / 2, h - 66), "%d km/h" % roundi(absf(c.speed) * 3.6), 40, Color.WHITE, HORIZONTAL_ALIGNMENT_CENTER)
 		_text(Vector2(w / 2, h - 32), "%s · tanque %d%% · lataria %d%%" % [c.spec.name, roundi(c.fuel), maxi(0, roundi(c.hp / c.spec.hp * 100))], 18, Color("cfd8dc"), HORIZONTAL_ALIGNMENT_CENTER)
-	if show_fps: _text(Vector2(20, 284), "%d FPS" % Engine.get_frames_per_second(), 18, Color("b2ff59"))
+	if show_fps: _monitor()
 	if toast_t > 0:
 		_text(Vector2(w / 2, h * 0.27), toast_text, 24, Color("fff59d"), HORIZONTAL_ALIGNMENT_CENTER)
 	if not game.dialog.is_empty() and game.choice.is_empty():

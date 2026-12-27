@@ -10,6 +10,12 @@ static var meshes: Dictionary = {}
 static var looks: Dictionary = {}
 static var hairs: Dictionary = {}
 static var flat: Dictionary = {}
+static var far_bodies: Dictionary = {}
+static var far_hairs: Dictionary = {}
+const NEAR := 20.0   # além disto: corpo e cabelo leves, sem olhos
+
+var far_body: MeshInstance3D
+var anim_acc := 0.0
 
 var anim: AnimationPlayer
 var body: MeshInstance3D
@@ -18,6 +24,7 @@ var extras: Array = []
 var current := ""
 var look: Dictionary
 var fem := false
+var riding := false
 
 static func random_look(i: int) -> Dictionary:
 	var skins := ["d9a67c", "c28a62", "a8714e", "8c5a3c", "6b442f", "cf9a70", "b57d57", "9a6644"]
@@ -41,6 +48,12 @@ static func prewarm() -> void:
 		l.shorts = i & 2 == 2
 		l.sleeve = i & 4 == 4
 		Human.new().setup(l).free()
+	for girl in [false, true]:
+		for style in ["long", "buns", "parted", "buzzed", "curto"]:
+			var l := random_look(1 if girl else 0)
+			l.style = style
+			l.beard = not girl
+			Human.new().setup(l).free()
 
 static func _setup_library() -> void:
 	var src: Node = load(DIR + "ual.glb").instantiate()
@@ -122,6 +135,17 @@ func dress(l: Dictionary) -> void:
 		looks[key] = m
 	body.mesh = meshes[mkey]
 	body.set_surface_override_material(0, looks[key])
+	body.visibility_range_end = NEAR
+	if not far_bodies.has(mkey): far_bodies[mkey] = Lod.simplify(meshes[mkey], 0, 1800)
+	if far_body == null:
+		far_body = MeshInstance3D.new()
+		far_body.skin = body.skin
+		body.get_parent().add_child(far_body)
+		far_body.skeleton = NodePath("..")
+		far_body.visibility_range_begin = NEAR
+		far_body.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	far_body.mesh = far_bodies[mkey]
+	far_body.set_surface_override_material(0, looks[key])
 	_head(l)
 
 func _head(l: Dictionary) -> void:
@@ -131,12 +155,13 @@ func _head(l: Dictionary) -> void:
 	var hair := Color(l.hair)
 	var tint := Color(minf(1.0, hair.r * 1.7 + 0.02), minf(1.0, hair.g * 1.7 + 0.02), minf(1.0, hair.b * 1.7 + 0.02))
 	for m: MeshInstance3D in skel.find_children("*", "MeshInstance3D", false, false):
+		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if m != body else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 		if m.name == &"Eyebrows":
 			var src := m.mesh.surface_get_material(0) as BaseMaterial3D
 			m.set_surface_override_material(0, _flat_mat("brow" + l.hair, tint.darkened(0.25), src.albedo_texture))
-			m.visibility_range_end = 30.0
+			m.visibility_range_end = NEAR
 		elif m.name == &"Eyes":
-			m.visibility_range_end = 30.0
+			m.visibility_range_end = NEAR
 	var cap := String(l.get("cap", ""))
 	var style: String = l.get("style", "long" if l.get("long", false) else "parted")
 	if cap != "" and not fem: style = "buzzed"
@@ -178,14 +203,18 @@ func _wear(file: String, key: String, tint: Color) -> void:
 		var m: MeshInstance3D = src.find_children("*", "MeshInstance3D", true, false)[0]
 		hairs[file] = [m.mesh, m.skin, (m.mesh.surface_get_material(0) as BaseMaterial3D).albedo_texture]
 		src.free()
-	var mi := MeshInstance3D.new()
-	mi.mesh = hairs[file][0]
-	mi.skin = hairs[file][1]
-	mi.set_surface_override_material(0, _flat_mat(file + key, tint, hairs[file][2], 0.6))
-	mi.visibility_range_end = 70.0
-	skel.add_child(mi)
-	mi.skeleton = NodePath("..")
-	extras.append(mi)
+	if not far_hairs.has(file): far_hairs[file] = Lod.simplify(hairs[file][0], 0, 250)
+	for far in [false, true]:
+		var mi := MeshInstance3D.new()
+		mi.mesh = far_hairs[file] if far else hairs[file][0]
+		mi.skin = hairs[file][1]
+		mi.set_surface_override_material(0, _flat_mat(file + key, tint, hairs[file][2], 0.6))
+		mi.visibility_range_begin = NEAR if far else 0.0
+		mi.visibility_range_end = 70.0 if far else NEAR
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		skel.add_child(mi)
+		mi.skeleton = NodePath("..")
+		extras.append(mi)
 
 ## Alisa a musculatura sob a roupa e dá folga de tecido; guarda a posição de repouso.
 static func _tailor(mesh: Mesh, shoulder: float, sleeve: float, leg: float, waist: float) -> ArrayMesh:
@@ -293,4 +322,106 @@ func locomotion(v: float) -> void:
 	else: play("Sprint", v / 6.2)
 
 func set_active(on: bool) -> void:
-	anim.active = on
+	anim.active = on and not riding
+
+## Avança a animação só de tempos em tempos (0 = todo quadro; negativo = parada, fora de vista).
+func animate(dt: float, every: float) -> void:
+	if anim.callback_mode_process != AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL:
+		anim.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+	anim_acc = minf(anim_acc + dt, 0.5)
+	if every < 0.0 or anim_acc < every or not anim.active: return
+	anim.advance(anim_acc)
+	anim_acc = 0.0
+
+# ── pilotagem de moto ──
+static var ride_poses: Dictionary = {}
+
+## Senta na moto: mãos nas manoplas, pés nas pedaleiras, tronco inclinado.
+## A pose é calculada uma vez por tipo de corpo e fica parada (sem custo de animação).
+func ride() -> void:
+	position = Vector3.ZERO
+	anim.active = false
+	riding = true
+	if not ride_poses.has(fem):
+		# dedos fechados: copia a primeira pose de dirigir
+		var a: Animation = library.get_animation("Driving")
+		for t in a.get_track_count():
+			var path := String(a.track_get_path(t))
+			var bone := skel.find_bone(path.get_slice(":", 1))
+			if bone >= 0 and a.track_get_type(t) == Animation.TYPE_ROTATION_3D:
+				skel.set_bone_pose_rotation(bone, a.rotation_track_interpolate(t, 0.0))
+		_solve_ride()
+		var pose: Array = []
+		for i in skel.get_bone_count():
+			pose.append([skel.get_bone_pose_position(i), skel.get_bone_pose_rotation(i)])
+		ride_poses[fem] = pose
+	for i in ride_poses[fem].size():
+		skel.set_bone_pose_position(i, ride_poses[fem][i][0])
+		skel.set_bone_pose_rotation(i, ride_poses[fem][i][1])
+
+func _bone(n: String) -> int:
+	return skel.find_bone(n)
+
+## Pose no espaço do esqueleto, somada osso a osso (vale mesmo antes de entrar na cena).
+func _global(i: int) -> Transform3D:
+	var t := skel.get_bone_pose(i)
+	var parent := skel.get_bone_parent(i)
+	return t if parent < 0 else _global(parent) * t
+
+func _at(n: String) -> Vector3:
+	return _global(_bone(n)).origin
+
+## Gira um osso (no espaço do esqueleto) sem mexer nos pais.
+func _turn(n: String, q: Quaternion) -> void:
+	var i := _bone(n)
+	var parent := _global(skel.get_bone_parent(i)).basis.orthonormalized()
+	var now := _global(i).basis.orthonormalized()
+	skel.set_bone_pose_rotation(i, (parent.inverse() * (Basis(q) * now)).orthonormalized().get_rotation_quaternion())
+
+func _aim(n: String, child: String, dir: Vector3) -> void:
+	_turn(n, Quaternion((_at(child) - _at(n)).normalized(), dir.normalized()))
+
+## Cinemática inversa de braço ou perna: "bend" diz para onde vai o cotovelo ou joelho.
+func _reach(top: String, mid: String, end: String, target: Vector3, bend: Vector3) -> void:
+	var a := _at(top)
+	var l1 := a.distance_to(_at(mid))
+	var l2 := _at(mid).distance_to(_at(end))
+	var d := clampf(a.distance_to(target), absf(l1 - l2) + 0.01, l1 + l2 - 0.005)
+	var dir := (target - a).normalized()
+	var cos_a := clampf((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d), -1.0, 1.0)
+	var side := (bend - dir * bend.dot(dir)).normalized()
+	_aim(top, mid, dir * cos_a + side * sqrt(1.0 - cos_a * cos_a))
+	_aim(mid, end, target - _at(mid))
+
+func _solve_ride() -> void:
+	# coordenadas do piloto = coordenadas da moto
+	var to_skel := Transform3D.IDENTITY
+	var node: Node3D = skel
+	while node != self:
+		to_skel = node.transform * to_skel
+		node = node.get_parent()
+	to_skel = to_skel.affine_inverse()
+	var p := func(x: float, y: float, z: float) -> Vector3: return to_skel * Vector3(x, y, z)
+	var d := func(x: float, y: float, z: float) -> Vector3: return (to_skel.basis * Vector3(x, y, z)).normalized()
+	for n in ["pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "Head", "clavicle_l", "clavicle_r"]:
+		skel.set_bone_pose_rotation(_bone(n), skel.get_bone_rest(_bone(n)).basis.get_rotation_quaternion())
+	var hips := _bone("pelvis")
+	var parent := _global(skel.get_bone_parent(hips))
+	skel.set_bone_pose_position(hips, parent.affine_inverse() * p.call(0.0, 0.99, -0.31))
+	var right: Vector3 = d.call(1.0, 0.0, 0.0)
+	# inclinação para a frente, distribuída pela coluna; a cabeça volta a olhar a rua
+	for item: Array in [["pelvis", 0.14], ["spine_01", 0.17], ["spine_02", 0.17], ["spine_03", 0.1], ["neck_01", -0.24], ["Head", -0.28]]:
+		_turn(item[0], Quaternion(right, item[1]))
+	for side: String in ["l", "r"]:
+		var s := signf((to_skel.affine_inverse() * _at("thigh_" + side)).x)
+		_reach("thigh_" + side, "calf_" + side, "foot_" + side, p.call(s * 0.19, 0.47, -0.02), d.call(s * 0.22, 0.35, 1.0))
+		_aim("foot_" + side, "ball_" + side, d.call(s * 0.12, -0.35, 1.0))
+		_reach("upperarm_" + side, "lowerarm_" + side, "hand_" + side, p.call(s * 0.285, 1.155, 0.205), d.call(s * 1.0, -0.55, -0.25))
+		_aim("hand_" + side, "middle_01_" + side, d.call(-s * 0.12, -0.3, 1.0))
+		# palma para baixo: o polegar fica para o lado de dentro
+		var axis := (_at("middle_01_" + side) - _at("hand_" + side)).normalized()
+		var across := _at("index_01_" + side) - _at("pinky_01_" + side)
+		var want: Vector3 = d.call(-s, 0.0, 0.0)
+		across -= axis * across.dot(axis)
+		want -= axis * want.dot(axis)
+		_turn("hand_" + side, Quaternion(axis, across.signed_angle_to(want, axis)))

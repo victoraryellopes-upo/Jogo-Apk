@@ -2,6 +2,9 @@ class_name World
 extends Node3D
 ## Cidade: vias e rios reais, construções por bairro, colisão e carregamento por blocos.
 const CH := 200.0
+const CELL := 100.0       # setor de desenho (prédios e ruas)
+const NEAR := 130.0       # até aqui (do centro do setor) os prédios têm todos os detalhes
+const BUDGET_US := 3000   # tempo por quadro gasto montando blocos
 const OC := 3.0
 const SHOP_NAMES := ["MERCADINHO SÃO JOSÉ", "FARMÁCIA DO POVO", "PADARIA PÃO QUENTE", "ARMARINHO CENTRAL", "CAJUÍNA DA DONA ROSA", "AÇOUGUE BOI BOM", "SORVETERIA CALOR", "ÓTICA VISÃO", "CALÇADOS PIAUÍ", "MOTO PEÇAS PARNAÍBA", "LANCHONETE DO POTI", "MÓVEIS TERESINA", "CELULAR & CIA", "DEPÓSITO BOM PREÇO", "SALÃO BELEZA PURA", "PANELADA DA HORA"]
 var OW := int(ceil((Geo.MAX.x - Geo.MIN.x) / OC))
@@ -22,12 +25,15 @@ var river_hash: Dictionary = {}
 var chunks: Dictionary = {}
 var tree_meshes: Array = []
 var far_meshes: Array = []
+var mid_meshes: Array = []
 var rng := RandomNumberGenerator.new()
 var roadnet: Roads
 var props: Dictionary = {}
 var spots: Dictionary = {}
 var pending: Dictionary = {}
 var view_dist := 380.0
+var jobs: Array = []      # etapas de montagem pendentes: [bloco, função]
+var use_occluders := true
 
 func _ready() -> void:
 	rng.seed = 91
@@ -352,6 +358,7 @@ func _load_trees() -> void:
 				sm.cull_mode = BaseMaterial3D.CULL_DISABLED
 		var h := m.get_aabb().size.y
 		tree_meshes.append([m, 7.0 / maxf(h, 0.1)])
+		mid_meshes.append(_mid_tree(m))
 		scene.free()
 	var g := MB.new()
 	var y := 0.0
@@ -375,6 +382,22 @@ func _load_trees() -> void:
 		t.cyl(0, 2.2, 0, 1.0, 2.6, 1.7, 6, col.darkened(0.15), 0, false)
 		t.cyl(0, 3.9, 0, 2.6, 0.2, 2.4, 6, col, 0, false)
 		far_meshes.append(t.mesh(mat))
+
+## Árvore de meia distância: metade do tronco e um terço das folhas (um pouco maiores).
+func _mid_tree(m: Mesh) -> ArrayMesh:
+	var out := ArrayMesh.new()
+	for s in m.get_surface_count():
+		var sm := m.surface_get_material(s) as BaseMaterial3D
+		var leaves := sm != null and sm.resource_name.begins_with("Leaves") # o tronco também vem como transparente
+		var a: Array
+		if leaves:
+			a = Lod.thin_leaves(m.surface_get_arrays(s), 3, 1.6)
+			a[Mesh.ARRAY_TANGENT] = null
+		else:
+			a = Lod.simplify(m, s, 700).surface_get_arrays(0)
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+		out.surface_set_material(s, sm)
+	return out
 
 ## Cobertura do solo por região: r = grama, g = capim seco, b = piso/cimentado.
 func _soil(p: Vector2) -> Color:
@@ -710,52 +733,93 @@ func _building(g: MB, b: Array) -> String:
 			g.cyl(x, 0.45, front - 0.6, 0.45, 0.18, 0.55, 9, Color("c9673a"))
 	return ""
 
-func _ground_layer(k: Vector2i) -> MB:
-	var g := MB.new()
-	roadnet.surface(g, k)
-	roadnet.markings(g, k)
-	return g
-
 ## Parte pesada do bloco (só dados): pode rodar fora da thread principal.
 func _heavy(k: Vector2i) -> Dictionary:
-	var main := MB.new()
 	var bridge := MB.new()
-	var names: Array = []
 	_bridge_geometry(bridge, road_segs.get(k, []))
+	var cells: Dictionary = {}
 	for b in buildings.get(k, []):
-		var n := _building(main, b)
-		if n != "": names.append([b, n])
-	return {"ground": _ground_layer(k), "main": main, "bridge": bridge, "names": names}
+		_push(cells, Vector2i((b[0] / CELL).floor()), b)
+	var blocks: Array = []
+	for cell in cells:
+		var near := MB.new()
+		var far := MB.new()
+		far.lod = true
+		var names: Array = []
+		for b in cells[cell]:
+			var n := _building(near, b)
+			_building(far, b)
+			if n != "": names.append([b, n])
+		blocks.append({"near": near, "far": far, "names": names})
+	var road := MB.new()
+	roadnet.surface(road, k)
+	var paint := MB.new()
+	roadnet.markings(paint, k)
+	return {"blocks": blocks, "road": road.split(CELL).values(), "paint": paint.split(CELL).values(), "bridge": bridge}
 
-func _attach(root: Node3D, h: Dictionary) -> void:
-	if not h.main.is_empty(): h.main.instance(mat, root)
-	if not h.bridge.is_empty(): h.bridge.instance(mat, root, false)
-	if not h.ground.is_empty(): h.ground.instance(mat, root, false)
-	for n in h.names: _sign(root, n[0], n[1])
+func _ranged(g: MB, root: Node3D, shadows: bool, begin := 0.0, end := 0.0) -> void:
+	if g.is_empty(): return
+	var mi := g.instance(mat, root, shadows)
+	mi.visibility_range_begin = begin
+	mi.visibility_range_end = end
+
+func _occluder(g: MB, root: Node3D) -> void:
+	# só em quadras densas: fora delas o teste custa mais do que economiza
+	if not use_occluders or g.occluders.size() < 6: return
+	var verts := PackedVector3Array()
+	var index := PackedInt32Array()
+	for o in g.occluders:
+		var t: Transform3D = o[0]
+		var h: Vector3 = o[1] / 2
+		var base := verts.size()
+		for i in 8:
+			verts.append(t * Vector3(h.x if i & 1 else -h.x, h.y if i & 2 else -h.y, h.z if i & 4 else -h.z))
+		for i: int in [0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3]:
+			index.append(base + i)
+	var occ3 := ArrayOccluder3D.new()
+	occ3.set_arrays(verts, index)
+	var node := OccluderInstance3D.new()
+	node.occluder = occ3
+	root.add_child(node)
+
+## Coloca o bloco na fila em pedaços pequenos, para não travar um quadro inteiro.
+func _attach(k: Vector2i, root: Node3D, h: Dictionary) -> void:
+	for g: MB in h.road:
+		jobs.append([k, func(): _ranged(g, root, false)])
+	for b: Dictionary in h.blocks:
+		jobs.append([k, func():
+			_ranged(b.near, root, true, 0.0, NEAR)
+			_occluder(b.near, root)
+			for n in b.names: _sign(root, n[0], n[1])])
+		jobs.append([k, func(): _ranged(b.far, root, false, NEAR, 0.0)])
+	for g: MB in h.paint:
+		jobs.append([k, func(): _ranged(g, root, false, 0.0, 190.0)])
+	jobs.append([k, func(): _ranged(h.bridge, root, false)])
+
+func _run_jobs(all: bool) -> void:
+	var t0 := Time.get_ticks_usec()
+	while not jobs.is_empty() and (all or Time.get_ticks_usec() - t0 < BUDGET_US):
+		var j: Array = jobs.pop_front()
+		if chunks.has(j[0]): j[1].call()
 
 func _make_chunk(k: Vector2i, threaded := false) -> void:
 	var root := Node3D.new()
-	var detail := MB.new()
-	var pools := PackedVector3Array()
-	for l in lamps.get(k, []):
-		detail.at(l[0].x, 0, l[0].y, l[1])
-		detail.cyl(0, 0, 0, 0.14, 0.09, 6.0, 6, Color("77797c"))
-		detail.box(0, 5.95, -0.7, 0.1, 0.1, 1.5, Color("77797c"))
-		detail.box(0, 5.8, -1.45, 0.4, 0.2, 0.7, Color("fff0c0"), MB.LAMP, MB.PLAIN)
-		pools.append(detail.xf * Vector3(0, 0.16, -2.0))
-	roadnet.sign_geometry(detail, root, k)
-	for pr in props.get(k, []):
-		_prop(detail, pr)
-	if threaded:
-		var box: Array = []
-		var id := WorkerThreadPool.add_task(func(): box.append(_heavy(k)))
-		pending[k] = [id, box]
-	else:
-		_attach(root, _heavy(k))
-	if not detail.is_empty():
-		var mi := detail.instance(mat, root, false)
-		mi.visibility_range_end = 260.0
-	if not pools.is_empty():
+	add_child(root)
+	chunks[k] = root
+	var detail := func() -> void:
+		var g := MB.new()
+		var pools := PackedVector3Array()
+		for l in lamps.get(k, []):
+			g.at(l[0].x, 0, l[0].y, l[1])
+			g.cyl(0, 0, 0, 0.14, 0.09, 6.0, 6, Color("77797c"))
+			g.box(0, 5.95, -0.7, 0.1, 0.1, 1.5, Color("77797c"))
+			g.box(0, 5.8, -1.45, 0.4, 0.2, 0.7, Color("fff0c0"), MB.LAMP, MB.PLAIN)
+			pools.append(g.xf * Vector3(0, 0.16, -2.0))
+		roadnet.sign_geometry(g, root, k)
+		for pr in props.get(k, []):
+			_prop(g, pr)
+		_ranged(g, root, false, 0.0, 230.0)
+		if pools.is_empty(): return
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		var q := PlaneMesh.new()
@@ -771,21 +835,31 @@ func _make_chunk(k: Vector2i, threaded := false) -> void:
 		mi.visible = pool_mat.albedo_color.a > 0.02
 		mi.visibility_range_end = 200.0
 		root.add_child(mi)
+	if threaded:
+		var box: Array = []
+		var id := WorkerThreadPool.add_task(func(): box.append(_heavy(k)))
+		pending[k] = [id, box]
+	else:
+		_attach(k, root, _heavy(k))
+	jobs.append([k, detail])
 	var cells: Dictionary = {}
 	for t in trees.get(k, []):
 		_push(cells, Vector2i((t[0] / 66.7).floor()), t)
 	for cell in cells:
-		var center := (Vector2(cell) + Vector2(0.5, 0.5)) * 66.7
-		for kind in 3:
-			var list: Array = cells[cell].filter(func(t): return t[1] == kind)
-			if list.is_empty(): continue
-			if kind == 2:
-				_tree_batch(root, tree_meshes[2][0], 1.0, list, center, 0.0, view_dist)
-			else:
-				_tree_batch(root, tree_meshes[kind][0], tree_meshes[kind][1], list, center, 0.0, 75.0)
-				_tree_batch(root, far_meshes[kind], 1.0, list, center, 75.0, view_dist)
-	add_child(root)
-	chunks[k] = root
+		jobs.append([k, _tree_cell.bind(root, cell, cells[cell])])
+	if not threaded: _run_jobs(true)
+
+func _tree_cell(root: Node3D, cell: Vector2i, all: Array) -> void:
+	var center := (Vector2(cell) + Vector2(0.5, 0.5)) * 66.7
+	for kind in 3:
+		var list: Array = all.filter(func(t): return t[1] == kind)
+		if list.is_empty(): continue
+		if kind == 2:
+			_tree_batch(root, tree_meshes[2][0], 1.0, list, center, 0.0, view_dist)
+		else:
+			_tree_batch(root, tree_meshes[kind][0], tree_meshes[kind][1], list, center, 0.0, 50.0)
+			_tree_batch(root, mid_meshes[kind], tree_meshes[kind][1], list, center, 50.0, 95.0)
+			_tree_batch(root, far_meshes[kind], 1.0, list, center, 95.0, view_dist)
 
 func _tree_batch(root: Node3D, mesh: Mesh, base: float, list: Array, center: Vector2, begin: float, end: float) -> void:
 	var mm := MultiMesh.new()
@@ -802,7 +876,7 @@ func _tree_batch(root: Node3D, mesh: Mesh, base: float, list: Array, center: Vec
 	mi.position = origin
 	mi.visibility_range_begin = begin
 	mi.visibility_range_end = end
-	if begin > 0.0: mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if begin > 0.0 or mesh == tree_meshes[2][0] and list.size() < 3: mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	root.add_child(mi)
 
 func _prop(g: MB, pr: Array) -> void:
@@ -857,26 +931,36 @@ func _collect(wait := false) -> void:
 		if not wait and not WorkerThreadPool.is_task_completed(t[0]): continue
 		WorkerThreadPool.wait_for_task_completion(t[0])
 		pending.erase(k)
-		if chunks.has(k): _attach(chunks[k], t[1][0])
+		if chunks.has(k): _attach(k, chunks[k], t[1][0])
 
 func _exit_tree() -> void:
 	_collect(true)
 
-## Carrega blocos perto do jogador e libera os distantes.
-func stream(p: Vector2, budget := 1) -> void:
-	_collect(budget > 4)
+## Carrega blocos perto do jogador (e à frente, conforme a velocidade) e libera os distantes.
+## budget > 4 monta tudo na hora (carga inicial, teleporte).
+func stream(p: Vector2, budget := 1, vel := Vector2.ZERO) -> void:
+	var now := budget > 4
+	_collect(now)
+	var ahead := p + (vel * 4.0).limit_length(CH)
 	var c := Vector2i((p / CH).floor())
-	var n := int(ceil(view_dist / CH))
+	var n := int(ceil(view_dist / CH)) + 1
 	var missing: Array = []
 	for i in range(c.x - n, c.x + n + 1):
 		for j in range(c.y - n, c.y + n + 1):
 			var k := Vector2i(i, j)
-			var d := ((Vector2(k) + Vector2(0.5, 0.5)) * CH).distance_to(p)
-			if d < view_dist + CH * 0.5 and not chunks.has(k): missing.append([d, k])
+			var mid := (Vector2(k) + Vector2(0.5, 0.5)) * CH
+			var d := mid.distance_to(p)
+			if (d < view_dist + CH * 0.5 or mid.distance_to(ahead) < view_dist + CH * 0.5) and not chunks.has(k):
+				missing.append([mid.distance_to(ahead), k, d])
 	missing.sort_custom(func(a, b): return a[0] < b[0])
-	for m in missing.slice(0, budget):
-		_make_chunk(m[1], budget <= 4 and m[0] > CH)
+	# um bloco em segundo plano por vez
+	if now or (pending.is_empty() and jobs.size() < 8):
+		for m in missing.slice(0, budget):
+			_make_chunk(m[1], not now and m[2] > 120.0)
+	_run_jobs(now)
 	for k in chunks.keys():
-		if ((Vector2(k) + Vector2(0.5, 0.5)) * CH).distance_to(p) > view_dist + CH * 1.3 and not pending.has(k):
+		var mid := (Vector2(k) + Vector2(0.5, 0.5)) * CH
+		if mid.distance_to(p) > view_dist + CH * 1.3 and not pending.has(k):
 			chunks[k].queue_free()
 			chunks.erase(k)
+			jobs = jobs.filter(func(j): return j[0] != k)

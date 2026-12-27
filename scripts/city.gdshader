@@ -46,12 +46,13 @@ void fragment() {
 	float layer = -1.0;               // camada do mapa de normais
 	vec2 nuv = vec2(0.0);
 	float bump = 1.0;
+	float dist = -VERTEX.z;     // longe, o relevo e a segunda amostra não aparecem
 
 	if (k == 1) { // asfalto: duas escalas para quebrar a repetição
 		nuv = wpos.xz / 4.0; layer = 0.0;
 		vec4 a = tex(nuv, 0.0);
-		vec4 b = tex(wpos.zx / 17.0 + 0.37, 0.0);
-		col = mix(a.rgb, b.rgb, 0.35) * COLOR.rgb * (1.05 + g2 * 0.5);
+		vec3 b = dist < 60.0 ? tex(wpos.zx / 17.0 + 0.37, 0.0).rgb : a.rgb;
+		col = mix(a.rgb, b, 0.35) * COLOR.rgb * (1.05 + g2 * 0.5);
 		col *= 1.0 - smoothstep(0.66, 0.72, g2) * 0.14; // remendos
 		rough = mix(a.a, 0.18, wet);
 		col *= 1.0 - wet * 0.35;
@@ -161,9 +162,9 @@ void fragment() {
 		nuv = w / (paved > 0.5 ? 3.5 : grass > 0.5 ? 3.0 : dry > 0.5 ? 4.5 : 4.0);
 	}
 
-	if (layer >= 0.0) {
+	if (layer >= 0.0 && dist < 45.0) {
 		vec2 nm = texture(normal_tex, vec3(nuv, layer)).rg * 2.0 - 1.0;
-		nm *= bump;
+		nm *= bump * (1.0 - smoothstep(32.0, 45.0, dist)); // some aos poucos
 		vec3 t = flat_ ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), N));
 		vec3 bt = flat_ ? vec3(0.0, 0.0, -1.0) : vec3(0.0, 1.0, 0.0);
 		vec3 n = normalize(N + t * nm.x + bt * nm.y);

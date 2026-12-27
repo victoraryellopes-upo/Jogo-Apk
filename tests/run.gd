@@ -30,6 +30,7 @@ func _process(_d):
 	g = main.game
 	g.set_process(false)
 	run()
+	run_perf()
 	print("RESULTADO: %d/%d testes passaram" % [total - fails, total])
 	quit(1 if fails else 0)
 	return true
@@ -197,3 +198,67 @@ func if_car():
 	if g.car:
 		g.car.pos = g.pos
 		g.car.speed = 0.0
+
+func run_perf():
+	var t := g.traffic
+	var w := g.world
+	g.car = null; g.on_mirante = false; g.dialog = []; g.menu = {}; g.clear_wanted()
+	tp(Geo.pois["pedro2"].pos); w.stream(g.pos, 99)
+	ok(w.jobs.is_empty(), "teleporte monta a vizinhança na hora")
+	# carregamento gradual
+	for c in w.chunks.keys(): w.chunks[c].queue_free()
+	w.chunks.clear(); w.jobs.clear(); w._collect(true)
+	var frames := 0
+	for i in 3000:
+		w.stream(g.pos, 1)
+		OS.delay_msec(2)
+		frames += 1
+		if i > 50 and w.jobs.is_empty() and w.pending.is_empty() and i % 50 == 0: break
+	var missing := 0
+	var c0 := Vector2i((g.pos / World.CH).floor())
+	for i in range(-3, 4):
+		for j in range(-3, 4):
+			var k := c0 + Vector2i(i, j)
+			if ((Vector2(k) + Vector2(0.5, 0.5)) * World.CH).distance_to(g.pos) < w.view_dist + World.CH * 0.5 and not w.chunks.has(k): missing += 1
+	ok(missing == 0 and w.jobs.is_empty() and w.pending.is_empty(), "carregamento gradual completa a cidade (%d quadros, faltando %d)" % [frames, missing])
+	# colisão não depende do que está desenhado
+	var b: Array = []
+	for k in w.buildings:
+		for x in w.buildings[k]:
+			if x[4] != "estac" and b.is_empty() and x[0].distance_to(g.pos) > 1500.0: b = x
+	ok(w.collide(b[0], 0.4) != Vector2.ZERO, "colisão vale mesmo em área não carregada")
+	# veículos distantes andam; os de missão atualizam todo quadro
+	var n: int = t.nearest_node(g.pos + Vector2(230, 0))
+	var far := t.make_car("sedan", "ffffff", t.nodes[n].p)
+	var mission := t.make_car("sedan", "ffffff", t.nodes[n].p + Vector2(0, 40))
+	for c: Vehicle in [far, mission]:
+		c.from = t.nearest_node(c.pos)
+		c.edge = t.pick_edge(c.from, -1)
+		c.to = c.edge.to
+		c.pos = t.lane_point(c)[0]
+		c.h = t.lane_point(c)[1]
+		c.ai = "traffic"; c.speed = 8.0; c.keep = true
+	far.keep = false
+	var a := far.pos
+	var updates := 0
+	var last := mission.pos
+	for i in 30:
+		t.update(1.0 / 30.0, g.time + i / 30.0, 12.0, g.pos, null, 0.0)
+		if mission.pos != last: updates += 1
+		last = mission.pos
+	var moved := far.pos.distance_to(a) if is_instance_valid(far) and t.cars.has(far) else -1.0
+	ok(moved > 0.5 or moved < 0.0, "veículo distante continua andando (%.1f m)" % moved)
+	ok(updates >= 25 and t.cars.has(mission), "veículo de missão atualiza a cada quadro (%d/30)" % updates)
+	# moto: piloto sentado, mãos no guidão
+	for l in [Human.random_look(0), Human.random_look(1)]:
+		var m := t.make_car("moto", "a11d1d", g.pos + Vector2(3, 3))
+		m.set_driver(l)
+		var d: Human = m.driver
+		var bad := 0.0
+		for side: String in ["l", "r"]:
+			var hand := d._at("hand_" + side)
+			bad = maxf(bad, hand.distance_to(Vector3(signf(hand.x) * 0.285, 1.155, 0.205)))
+		ok(d.riding and not d.anim.active and bad < 0.08, "piloto %s segura o guidão (erro %.0f cm)" % ["mulher" if d.fem else "homem", bad * 100.0])
+		t.remove_car(m)
+	var box: AABB = Vehicle._far("sedan", "ffffff").get_aabb()
+	ok(box.size.y > 1.1 and box.size.z > 3.8, "carro distante mantém a carroceria (%.1f x %.1f m)" % [box.size.z, box.size.y])

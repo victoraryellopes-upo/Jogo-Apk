@@ -5,9 +5,9 @@ signal toast(text: String)
 
 const SAVE_PATH := "user://save.json"
 const QUALITY := [
-	{"name": "Baixa", "view": 260.0, "cars": 9, "peds": 8, "shadow": false, "scale": 0.7},
-	{"name": "Média", "view": 380.0, "cars": 15, "peds": 14, "shadow": true, "scale": 0.85},
-	{"name": "Alta", "view": 520.0, "cars": 24, "peds": 22, "shadow": true, "scale": 1.0},
+	{"name": "Baixa", "view": 260.0, "cars": 9, "peds": 8, "shadow": 0.0, "scale": 0.7, "min_scale": 0.5, "msaa": false},
+	{"name": "Média", "view": 340.0, "cars": 14, "peds": 12, "shadow": 45.0, "scale": 0.85, "min_scale": 0.6, "msaa": false},
+	{"name": "Alta", "view": 520.0, "cars": 24, "peds": 22, "shadow": 80.0, "scale": 1.0, "min_scale": 0.75, "msaa": true},
 ]
 
 var world: World
@@ -23,6 +23,10 @@ var s: Dictionary
 var input := {"move": Vector2.ZERO, "gas": false, "brake": false, "hand": false, "fire": false, "run": false}
 var quality := 1
 var sensitivity := 1.0
+var auto_res := true     # baixa a resolução 3D quando o aparelho não acompanha
+var fps_cap := 60
+var res_scale := 0.85
+var res_t := 0.0
 var paused := false
 
 var pos := Vector2.ZERO
@@ -132,6 +136,7 @@ func start(fresh: bool, q: int) -> void:
 	add_child(sfx)
 	_environment()
 	Human.prewarm()
+	Vehicle.prewarm()
 	human = Human.new().setup(s.outfit)
 	add_child(human)
 	pos = Vector2(s.x, s.z)
@@ -142,6 +147,7 @@ func start(fresh: bool, q: int) -> void:
 	cam.far = 2500
 	add_child(cam)
 	cam.make_current()
+	traffic.cam = cam
 	marker = _marker(Color(1, 0.84, 0, 0.45))
 	giver_marker = _marker(Color(0.16, 0.71, 0.96, 0.45))
 	gps_mesh = MeshInstance3D.new()
@@ -157,13 +163,17 @@ func set_quality(q: int) -> void:
 	world.view_dist = c.view
 	traffic.max_cars = c.cars
 	traffic.max_peds = c.peds
-	sun.shadow_enabled = c.shadow
+	sun.shadow_enabled = c.shadow > 0.0
+	sun.directional_shadow_max_distance = maxf(c.shadow, 1.0)
+	res_scale = c.scale
 	get_viewport().scaling_3d_scale = c.scale
+	get_viewport().msaa_3d = Viewport.MSAA_2X if c.msaa else Viewport.MSAA_DISABLED
+	get_viewport().use_occlusion_culling = true
 	get_viewport().mesh_lod_threshold = 4.0 if q == 0 else 2.0
 
 func _environment() -> void:
 	sun = DirectionalLight3D.new()
-	sun.directional_shadow_max_distance = 90.0
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL # uma passada de sombra, não quatro
 	sun.shadow_bias = 0.05
 	sun.shadow_normal_bias = 1.5
 	add_child(sun)
@@ -1081,7 +1091,6 @@ func _drive_player(dt: float) -> void:
 	pos = c.pos
 	heading = c.h
 	c.sync(dt, steer)
-	if c.driver: c.driver.play("Driving", 0.4)
 
 func _camera(dt: float) -> void:
 	cam_idle += dt
@@ -1191,10 +1200,27 @@ func _update_gps() -> void:
 	st.set_material(m)
 	gps_mesh.mesh = st.commit()
 
+## Ajusta a resolução do 3D (a interface fica nítida) para manter a fluidez.
+func _adapt_resolution(dt: float) -> void:
+	res_t += dt
+	if res_t < 1.5: return
+	res_t = 0.0
+	var c: Dictionary = QUALITY[quality]
+	var fps := Engine.get_frames_per_second()
+	if not auto_res: res_scale = c.scale
+	elif fps < fps_cap * 0.75: res_scale = maxf(c.min_scale, res_scale - 0.07)
+	elif fps > fps_cap * 0.93: res_scale = minf(c.scale, res_scale + 0.04)
+	get_viewport().scaling_3d_scale = res_scale
+
+func set_fps_cap(v: int) -> void:
+	fps_cap = v
+	Engine.max_fps = v
+
 func _process(dt: float) -> void:
 	if paused:
 		for k in ["engine", "siren", "music", "city", "night", "rain"]: sfx.loop(k, 0.0)
 		return
+	_adapt_resolution(dt)
 	dt = minf(dt, 0.1)
 	var n := int(ceil(dt / 0.034))
 	for i in n: tick(dt / n)
@@ -1229,7 +1255,8 @@ func _frame(dt: float) -> void:
 		if t[1] < 0.0:
 			t[0].queue_free()
 			tracers.erase(t)
-	world.stream(pos, 1)
+	var vel := Vector2(sin(car.h), cos(car.h)) * car.speed if car else Vector2.ZERO
+	world.stream(pos, 1, vel)
 	var t = target()
 	marker.visible = t != null and not on_mirante
 	if t != null: marker.position = Vector3(t.x, 0, t.y)

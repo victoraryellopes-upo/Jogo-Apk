@@ -17,6 +17,8 @@ var signal_hash: Dictionary = {}
 var poles: Array = []
 var on_horn: Callable
 var rng := RandomNumberGenerator.new()
+var cam: Camera3D          # para saber o que está fora de vista
+var frame := 0
 
 class Ped:
 	var human: Human
@@ -29,6 +31,7 @@ class Ped:
 	var timer := 0.0
 	var speed := 1.35
 	var spot := -1
+	var wait := 0.0     # tempo acumulado de quem está longe
 	var look_at := Vector2.ZERO
 
 const SPOTS := ["pedro2", "potycabana", "troca", "encontro", "lanche_dirceu", "lanche_leste", "lanche_centro", "mercado", "poty", "benedito", "tshopping", "lagoas"]
@@ -240,6 +243,7 @@ func remove_ped(p: Ped) -> void:
 	peds.erase(p)
 	p.human.visible = false
 	p.human.set_active(false)
+	p.wait = 0.0
 	pool.append(p)
 
 func _spawn_walker(player: Vector2, minr: float) -> void:
@@ -300,10 +304,43 @@ func update(dt: float, time: float, hour: float, player: Vector2, player_car: Ve
 		for c in cars.duplicate():
 			var d: float = c.pos.distance_to(player)
 			if not c.keep and not c.owned and c != player_car and (d > 270.0 or (c.stuck > 14.0 and d > 60.0)): remove_car(c)
-	for c in cars:
-		if c != player_car: _drive(c, dt, time, player, player_car, rain)
+	frame += 1
+	# longe do jogador a lógica roda menos vezes, com o tempo acumulado; missão, dono e polícia sempre em dia
+	for i in cars.size():
+		var c: Vehicle = cars[i]
+		if c == player_car: continue
+		var d: float = c.pos.distance_squared_to(player)
+		var every := 1
+		if not c.keep and not c.owned and c.ai == "traffic": every = 6 if d > 160.0 * 160.0 else (3 if d > 90.0 * 90.0 else 1)
+		elif c.ai == "parked" and c.speed == 0.0 and d > 60.0 * 60.0: every = 30
+		c.wait += dt
+		if (frame + i) % every != 0: continue
+		var step := minf(c.wait, 0.25)
+		c.wait = 0.0
+		_drive(c, step, time, player, player_car, rain)
+	for i in peds.size():
+		var p: Ped = peds[i]
+		var d := p.pos.distance_squared_to(player)
+		p.wait += dt
+		if d > 45.0 * 45.0 and (frame + i) % (8 if d > 80.0 * 80.0 else 4) != 0: continue
+		var step := minf(p.wait, 0.3)
+		p.wait = 0.0
+		_walk(p, step, player)
+	_animate(dt)
+
+## Animação conforme distância e campo de visão.
+func _animate(dt: float) -> void:
+	var from := Vector2.ZERO
+	var fwd := Vector2.ZERO
+	if cam:
+		from = Vector2(cam.global_position.x, cam.global_position.z)
+		var f := -cam.global_basis.z
+		fwd = Vector2(f.x, f.z).normalized()
 	for p in peds:
-		_walk(p, dt, player)
+		var to: Vector2 = p.pos - from
+		var d: float = to.length()
+		var seen: bool = cam == null or d < 6.0 or to.dot(fwd) > d * 0.35
+		p.human.animate(dt, -1.0 if not seen else (0.0 if d < 14.0 else (0.05 if d < 28.0 else 0.11)))
 
 func _drive(c: Vehicle, dt: float, time: float, player: Vector2, player_car: Vehicle, rain: float) -> void:
 	c.honk -= dt

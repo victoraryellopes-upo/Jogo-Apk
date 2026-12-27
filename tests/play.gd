@@ -15,6 +15,7 @@ func _process(_d):
 	if f < 30: return false
 	var g = main.game
 	g.dialog = []
+	if f == 31: main.hud.show_fps = true
 	if f == 31:
 		g.s.hour = 10.0
 		var c: Array = g.curb_spot(Geo.pois["posto_frei"].pos)

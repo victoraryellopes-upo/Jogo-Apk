@@ -8,6 +8,8 @@ var c := PackedColorArray()
 var uv := PackedVector2Array()
 var uv2 := PackedVector2Array()
 var xf := Transform3D.IDENTITY
+var lod := false          # versão distante: sem grades, frisos e peças miúdas
+var occluders: Array = [] # caixas grandes (transformação, tamanho) que escondem o que está atrás
 
 func at(x: float, y: float, z: float, yaw := 0.0) -> void:
 	xf = Transform3D(Basis(Vector3.UP, yaw), Vector3(x, y, z))
@@ -38,6 +40,8 @@ func quad(a: Vector3, b: Vector3, d: Vector3, e: Vector3, col: Color, m := PLAIN
 
 ## Caixa com base em y. side = material das laterais.
 func box(x: float, y: float, z: float, w: float, h: float, d: float, col: Color, side := PLAIN, top := PLAIN) -> void:
+	if lod and w + h + d - maxf(w, maxf(h, d)) - minf(w, minf(h, d)) < 0.7: return
+	if w >= 5.0 and h >= 3.0 and d >= 5.0: occluders.append([xf * Transform3D(Basis.IDENTITY, Vector3(x, y + h / 2, z)), Vector3(w - 0.4, h - 0.3, d - 0.4)])
 	var a := Vector3(x - w / 2, y, z - d / 2)
 	var b := Vector3(x + w / 2, y + h, z + d / 2)
 	quad(Vector3(a.x, a.y, b.z), Vector3(b.x, a.y, b.z), Vector3(b.x, b.y, b.z), Vector3(a.x, b.y, b.z), col, side)
@@ -47,6 +51,9 @@ func box(x: float, y: float, z: float, w: float, h: float, d: float, col: Color,
 	quad(Vector3(a.x, b.y, b.z), Vector3(b.x, b.y, b.z), Vector3(b.x, b.y, a.z), Vector3(a.x, b.y, a.z), col, top)
 
 func cyl(x: float, y: float, z: float, r0: float, r1: float, h: float, seg: int, col: Color, m := PLAIN, cap := true) -> void:
+	if lod:
+		if maxf(r0, r1) < 0.45: return
+		seg = mini(seg, 5)
 	for i in seg:
 		var a0 := TAU * i / seg
 		var a1 := TAU * (i + 1) / seg
@@ -74,6 +81,7 @@ func hip(x: float, y: float, z: float, w: float, d: float, h: float, col: Color)
 
 ## Disco vertical voltado para +z (placas e lentes).
 func disc(x: float, y: float, z: float, r: float, seg: int, col: Color, m := PLAIN) -> void:
+	if lod and r < 0.7: return
 	var off := PI / 8 if seg == 8 else (PI / 2 if seg == 4 else 0.0)
 	for i in seg:
 		var a0 := TAU * i / seg + off
@@ -123,3 +131,21 @@ func instance(mat: Material, parent: Node, shadows := true) -> MeshInstance3D:
 	if not shadows: mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(mi)
 	return mi
+
+## Divide a malha em setores (pelo centro de cada triângulo), para o descarte por campo de visão.
+func split(cell: float) -> Dictionary:
+	var out: Dictionary = {}
+	for i in range(0, v.size(), 3):
+		var mid := (v[i] + v[i + 1] + v[i + 2]) / 3.0
+		var k := Vector2i(floori(mid.x / cell), floori(mid.z / cell))
+		var g: MB = out.get(k)
+		if g == null:
+			g = MB.new()
+			out[k] = g
+		for j in 3:
+			g.v.append(v[i + j])
+			g.n.append(n[i + j])
+			g.c.append(c[i + j])
+			g.uv.append(uv[i + j])
+			g.uv2.append(uv2[i + j])
+	return out

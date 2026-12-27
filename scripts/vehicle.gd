@@ -40,8 +40,10 @@ var driver: Human = null
 var wheels: Array = []
 var front: Array = []
 var body_root: Node3D
-var brake_mat: StandardMaterial3D
-var head_mat: StandardMaterial3D
+var brake: MeshInstance3D
+var far_mesh: MeshInstance3D
+var wait := 0.0 # tempo acumulado quando a lógica roda menos vezes
+const NEAR := 40.0  # além disto o carro vira uma malha única e leve
 var smoke: CPUParticles3D = null
 var bar: Array = []
 var _roll := 0.0
@@ -186,28 +188,90 @@ static func _round_box(g: Dictionary, k: String, c: Vector3, s: Vector3, r: floa
 	_loft(g, rings, func(_i, _j): return k, true, k)
 
 static func _commit(groups: Dictionary, col: String) -> ArrayMesh:
-	var am := ArrayMesh.new()
+	# cor, metal e rugosidade vão no vértice: a peça inteira é um único desenho
 	var look := {
-		"paint": _mat("paint" + col, Color(col), 0.35, 0.22),
-		"glass": _mat("glass", Color("1a2a36"), 0.6, 0.06),
-		"trim": _mat("trim", Color("17191c"), 0.1, 0.55),
-		"chrome": _mat("chrome", Color("d2d6da"), 0.9, 0.2),
-		"white": _mat("white", Color("eeeeea"), 0.2, 0.3),
-		"blue": _mat("pm", Color("0d2b66"), 0.4, 0.35),
-		"yellow": _mat("taxi", Color("fdd835"), 0.25, 0.35),
-		"lamp": _mat("lamp", Color("f4f7ff"), 0.6, 0.08),
-		"red": _mat("redlens", Color("8d0f14"), 0.4, 0.15),
-		"amber": _mat("amber", Color("f29a16"), 0.3, 0.2),
-		"seat": _mat("seat", Color("1d1b1a"), 0.0, 0.85),
-		"metal": _mat("metal", Color("6d7278"), 0.85, 0.35),
+		"paint": [Color(col), 0.35, 0.22], "glass": [Color("1a2a36"), 0.6, 0.06], "trim": [Color("17191c"), 0.1, 0.55],
+		"chrome": [Color("d2d6da"), 0.9, 0.2], "white": [Color("eeeeea"), 0.2, 0.3], "blue": [Color("0d2b66"), 0.4, 0.35],
+		"yellow": [Color("fdd835"), 0.25, 0.35], "lamp": [Color("f4f7ff"), 0.6, 0.08], "red": [Color("8d0f14"), 0.4, 0.15],
+		"amber": [Color("f29a16"), 0.3, 0.2], "seat": [Color("1d1b1a"), 0.0, 0.85], "metal": [Color("6d7278"), 0.85, 0.35],
 	}
+	var v := PackedVector3Array()
+	var n := PackedVector3Array()
+	var c := PackedColorArray()
+	var uv := PackedVector2Array()
 	for key in groups:
-		var a := []
-		a.resize(Mesh.ARRAY_MAX)
-		a[Mesh.ARRAY_VERTEX] = groups[key][0]
-		a[Mesh.ARRAY_NORMAL] = groups[key][1]
-		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
-		am.surface_set_material(am.get_surface_count() - 1, look[key])
+		var count: int = groups[key][0].size()
+		var colors := PackedColorArray()
+		colors.resize(count)
+		colors.fill(look[key][0])
+		var mr := PackedVector2Array()
+		mr.resize(count)
+		mr.fill(Vector2(look[key][1], look[key][2]))
+		v.append_array(groups[key][0])
+		n.append_array(groups[key][1])
+		c.append_array(colors)
+		uv.append_array(mr)
+	var a := []
+	a.resize(Mesh.ARRAY_MAX)
+	a[Mesh.ARRAY_VERTEX] = v
+	a[Mesh.ARRAY_NORMAL] = n
+	a[Mesh.ARRAY_COLOR] = c
+	a[Mesh.ARRAY_TEX_UV] = uv
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+	am.surface_set_material(0, _paint_material())
+	return am
+
+static func _paint_material() -> ShaderMaterial:
+	if not mats.has("vertex"):
+		var sh := Shader.new()
+		sh.code = """shader_type spatial;
+render_mode cull_disabled;
+void fragment() {
+	ALBEDO = pow(COLOR.rgb, vec3(2.2));
+	METALLIC = UV.x;
+	ROUGHNESS = UV.y;
+	NORMAL *= FRONT_FACING ? 1.0 : -1.0;
+}"""
+		var m := ShaderMaterial.new()
+		m.shader = sh
+		mats["vertex"] = m
+	return mats["vertex"]
+
+## Versão distante: carroceria e rodas numa malha só, simplificada.
+static func _far(type_: String, col: String) -> ArrayMesh:
+	var key := "far" + type_ + col
+	if cache.has(key): return cache[key]
+	if not cache.has("fargeo" + type_):
+		var axles := _axles(type_)
+		var st := SurfaceTool.new()
+		st.append_from(_body(type_, "ff00ff"), 0, Transform3D.IDENTITY)
+		# tudo sem índice: misturar malha indexada apagaria a carroceria
+		var loose := SurfaceTool.new()
+		loose.create_from(Lod.simplify(_wheel(axles[1], axles[2]), 0, 90), 0)
+		loose.deindex()
+		var wheel := loose.commit()
+		for p: Vector3 in axles[0]:
+			st.append_from(wheel, 0, Transform3D(Basis.IDENTITY, p))
+		st.index()
+		cache["fargeo" + type_] = _paintable(Lod.simplify(st.commit(), 0, 1500))
+	cache[key] = _tint(cache["fargeo" + type_], col)
+	return cache[key]
+
+## Os dois faróis (ou as duas lanternas) numa malha só.
+static func _lamps(key: String, spots: Array, size: Vector3, m: Material) -> ArrayMesh:
+	if cache.has(key): return cache[key]
+	var sm := SphereMesh.new()
+	sm.radius = 0.5
+	sm.height = 1.0
+	sm.radial_segments = 8
+	sm.rings = 4
+	var st := SurfaceTool.new()
+	for p: Vector3 in spots:
+		st.append_from(sm, 0, Transform3D(Basis.from_scale(size), p))
+	var am := st.commit()
+	am.surface_set_material(0, m)
+	cache[key] = am
 	return am
 
 ## Formas inspiradas em carros comuns no Brasil. Valores em metros; z positivo é a frente.
@@ -444,6 +508,9 @@ static func _moto(g: Dictionary) -> void:
 	for s: Array in [[-0.86, 0.04, 0.88, 0.93], [-0.66, 0.12, 0.84, 0.93], [-0.36, 0.13, 0.79, 0.87], [-0.14, 0.1, 0.8, 0.88], [-0.02, 0.05, 0.84, 0.93]]:
 		rings.append(_ring([Vector2(0, s[2]), Vector2(s[1], s[2] + 0.01), Vector2(s[1] * 0.9, s[3] - 0.015), Vector2(0, s[3])], s[0]))
 	_loft(g, rings, func(_i, _j): return "seat", true, "seat")
+	# pedaleiras
+	for x: float in [-1.0, 1.0]:
+		_tube(g, "trim", Vector3(x * 0.1, 0.38, 0.02), Vector3(x * 0.23, 0.37, 0.02), 0.022, 6)
 	# motor com aletas, escapamento e quadro
 	_blob(g, "metal", Vector3(0, 0.42, 0.04), Vector3(0.13, 0.15, 0.2))
 	for i in 5:
@@ -460,10 +527,10 @@ static func _moto(g: Dictionary) -> void:
 		_tube(g, "chrome", Vector3(x, 0.31, 0.68), Vector3(x, 0.72, 0.53), 0.022)
 		_tube(g, "trim", Vector3(x, 0.7, 0.54), Vector3(x, 1.02, 0.43), 0.032)
 		var s := signf(x)
-		_tube(g, "trim", Vector3(x * 0.3, 1.05, 0.42), Vector3(s * 0.34, 1.11, 0.33), 0.016, 6)
-		_tube(g, "seat", Vector3(s * 0.25, 1.095, 0.35), Vector3(s * 0.38, 1.115, 0.32), 0.026, 8)
-		_tube(g, "trim", Vector3(s * 0.24, 1.1, 0.36), Vector3(s * 0.33, 1.27, 0.37), 0.008, 4)
-		_blob(g, "trim", Vector3(s * 0.34, 1.29, 0.37), Vector3(0.065, 0.042, 0.022))
+		_tube(g, "trim", Vector3(x * 0.3, 1.05, 0.42), Vector3(s * 0.34, 1.135, 0.27), 0.016, 6)
+		_tube(g, "seat", Vector3(s * 0.24, 1.12, 0.29), Vector3(s * 0.38, 1.14, 0.26), 0.026, 8)
+		_tube(g, "trim", Vector3(s * 0.22, 1.12, 0.31), Vector3(s * 0.33, 1.29, 0.33), 0.008, 4)
+		_blob(g, "trim", Vector3(s * 0.34, 1.31, 0.33), Vector3(0.065, 0.042, 0.022))
 		_blob(g, "amber", Vector3(x * 1.9, 0.9, 0.54), Vector3(0.035, 0.028, 0.045))
 		_blob(g, "amber", Vector3(x * 1.3, 0.78, -0.95), Vector3(0.028, 0.025, 0.04))
 	# farol com carenagem, painel, para-lamas e placa
@@ -484,14 +551,58 @@ static func _moto(g: Dictionary) -> void:
 static func _body(type_: String, col: String) -> ArrayMesh:
 	var key := type_ + col
 	if cache.has(key): return cache[key]
-	var g: Dictionary = {}
-	if SPECS[type_].moto: _moto(g)
-	elif type_ == "onibus": _bus(g)
-	elif type_ == "caminhao": _truck(g)
-	else: _car(g, type_)
-	var am := _commit(g, col)
-	cache[key] = am
+	if not cache.has("geo" + type_):
+		var g: Dictionary = {}
+		if SPECS[type_].moto: _moto(g)
+		elif type_ == "onibus": _bus(g)
+		elif type_ == "caminhao": _truck(g)
+		else: _car(g, type_)
+		cache["geo" + type_] = _paintable(_commit(g, "ff00ff"))
+	cache[key] = _tint(cache["geo" + type_], col)
+	return cache[key]
+
+## Guarda a geometria e quais vértices são de lataria, para repintar sem gerar de novo.
+static func _paintable(mesh: ArrayMesh) -> Array:
+	var a := mesh.surface_get_arrays(0)
+	var uv: PackedVector2Array = a[Mesh.ARRAY_TEX_UV]
+	var paint := PackedInt32Array()
+	for i in uv.size():
+		if absf(uv[i].x - 0.35) < 0.01 and absf(uv[i].y - 0.22) < 0.01: paint.append(i)
+	return [a, paint]
+
+static func _tint(base: Array, col: String) -> ArrayMesh:
+	var a: Array = base[0].duplicate()
+	var colors: PackedColorArray = a[Mesh.ARRAY_COLOR].duplicate()
+	var c := Color(col)
+	for i: int in base[1]: colors[i] = c
+	a[Mesh.ARRAY_COLOR] = colors
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+	am.surface_set_material(0, _paint_material())
 	return am
+
+## Posição das rodas, raio e largura do pneu.
+static func _axles(type_: String) -> Array:
+	if SPECS[type_].moto:
+		return [[Vector3(0, 0.31, 0.68), Vector3(0, 0.31, -0.68)], 0.31, 0.11]
+	var x := 1.12 if type_ == "onibus" else 1.06
+	var zf := 3.6 if type_ == "onibus" else 2.48
+	var zr := -3.1 if type_ == "onibus" else -2.48
+	var r := 0.5
+	var ww := 0.3
+	if type_ != "onibus" and type_ != "caminhao":
+		var S := _shape("suv" if type_ == "viatura" else type_)
+		r = S.r
+		ww = 0.23
+		x = S.W - 0.11
+		zf = S.axle[0]
+		zr = S.axle[1]
+	return [[Vector3(x, r, zf), Vector3(-x, r, zf), Vector3(x, r, zr), Vector3(-x, r, zr)], r, ww]
+
+## Gera na carga todos os modelos, para não engasgar quando um veículo aparece.
+static func prewarm() -> void:
+	for t: String in SPECS:
+		_far(t, "ffffff")
 
 ## Roda: pneu de ombros arredondados e roda de liga (ou raiada, na moto).
 static func _wheel(r: float, w: float) -> ArrayMesh:
@@ -535,47 +646,42 @@ func setup(type_: String, color_: String, p: Vector2, heading := 0.0) -> Vehicle
 	add_child(body_root)
 	var mi := MeshInstance3D.new()
 	mi.mesh = _body(type, color)
+	mi.visibility_range_end = NEAR
 	body_root.add_child(mi)
 	var L: float = spec.len
 	var W: float = spec.wid / 2
-	var r := 0.33
-	var ww := 0.23
-	var places: Array
-	if spec.moto:
-		r = 0.31
-		ww = 0.11
-		places = [Vector3(0, r, 0.68), Vector3(0, r, -0.68)]
-	elif type == "onibus" or type == "caminhao":
-		r = 0.5
-		ww = 0.3
-		var x := 1.12 if type == "onibus" else 1.06
-		var zf := 3.6 if type == "onibus" else 2.48
-		var zr := -3.1 if type == "onibus" else -2.48
-		places = [Vector3(x, r, zf), Vector3(-x, r, zf), Vector3(x, r, zr), Vector3(-x, r, zr)]
-	else:
-		var S := _shape("suv" if type == "viatura" else type)
-		r = S.r
-		var x: float = S.W - 0.11
-		places = [Vector3(x, r, S.axle[0]), Vector3(-x, r, S.axle[0]), Vector3(x, r, S.axle[1]), Vector3(-x, r, S.axle[1])]
+	var axles := _axles(type)
+	var places: Array = axles[0]
+	var r: float = axles[1]
+	var ww: float = axles[2]
 	for i in places.size():
 		var pivot := Node3D.new()
 		pivot.position = places[i]
 		add_child(pivot)
 		var wm := MeshInstance3D.new()
 		wm.mesh = _wheel(r, ww)
-		wm.visibility_range_end = 130.0
+		wm.visibility_range_end = NEAR
+		wm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		pivot.add_child(wm)
 		wheels.append(wm)
 		if places[i].z > 0: front.append(pivot)
-	brake_mat = StandardMaterial3D.new()
-	brake_mat.albedo_color = Color("7a0c0c")
-	brake_mat.emission_enabled = true
-	brake_mat.emission = Color("ff1a10")
-	brake_mat.emission_energy_multiplier = 0.2
-	head_mat = _mat("head", Color("eef4ff"), 0.3, 0.15, Color("fff3cf"))
+	far_mesh = MeshInstance3D.new()
+	far_mesh.mesh = _far(type, color)
+	far_mesh.visibility_range_begin = NEAR
+	far_mesh.visibility_range_end = 260.0
+	far_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(far_mesh)
+	var head_mat := _mat("head", Color("eef4ff"), 0.3, 0.15, Color("fff3cf"))
+	var brake_mat := _mat("brake", Color("ff2a20"), 0.0, 0.3, Color("ff1a10"))
+	var heads: Array
+	var tails: Array
+	var head_size := Vector3(0.2, 0.07, 0.08)
+	var tail_size := Vector3(0.24, 0.07, 0.03)
 	if spec.moto:
-		_light(Vector3(0, 0.95, 0.63), Vector3(0.1, 0.09, 0.05), head_mat)
-		_light(Vector3(0, 0.84, -0.98), Vector3(0.12, 0.07, 0.05), brake_mat)
+		heads = [Vector3(0, 0.95, 0.63)]
+		head_size = Vector3(0.1, 0.09, 0.05)
+		tails = [Vector3(0, 0.84, -0.98)]
+		tail_size = Vector3(0.12, 0.07, 0.05)
 	else:
 		var hl := L / 2
 		var fy := 0.9
@@ -586,9 +692,11 @@ func setup(type_: String, color_: String, p: Vector2, heading := 0.0) -> Vehicle
 			fy = _curve(S.top, hl - 0.1) - 0.165
 			ry = _curve(S.top, -hl + 0.2) - 0.14
 			fx = S.W * 0.63
-		for x: float in [-fx, fx]:
-			_light(Vector3(x, fy, hl + 0.03), Vector3(0.2, 0.07, 0.08), head_mat)
-			_light(Vector3(x * 1.07, ry, -hl - 0.02), Vector3(0.24, 0.07, 0.03), brake_mat)
+		heads = [Vector3(-fx, fy, hl + 0.03), Vector3(fx, fy, hl + 0.03)]
+		tails = [Vector3(-fx * 1.07, ry, -hl - 0.02), Vector3(fx * 1.07, ry, -hl - 0.02)]
+	_light_mesh(_lamps("head" + type, heads, head_size, head_mat))
+	brake = _light_mesh(_lamps("tail" + type, tails, tail_size * 1.08, brake_mat))
+	brake.visible = false # parada, a lente vermelha da carroceria basta
 	if type == "viatura":
 		for i in 2:
 			var m := StandardMaterial3D.new()
@@ -599,6 +707,14 @@ func setup(type_: String, color_: String, p: Vector2, heading := 0.0) -> Vehicle
 			bar.append(m)
 	sync(0.0, 0.0)
 	return self
+
+func _light_mesh(mesh: Mesh) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.visibility_range_end = NEAR
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	body_root.add_child(mi)
+	return mi
 
 func _light(p: Vector3, size: Vector3, m: Material) -> void:
 	var mi := MeshInstance3D.new()
@@ -612,19 +728,20 @@ func _light(p: Vector3, size: Vector3, m: Material) -> void:
 	mi.scale = size
 	mi.position = p
 	mi.visibility_range_end = 160.0
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	body_root.add_child(mi)
 
 func set_color(c: String) -> void:
 	color = c
 	(body_root.get_child(0) as MeshInstance3D).mesh = _body(type, c)
+	far_mesh.mesh = _far(type, c)
 
 func set_driver(l: Dictionary) -> void:
 	clear_driver()
 	driver = Human.new().setup(l)
 	add_child(driver)
 	if spec.moto:
-		driver.position = Vector3(0, 0.34, -0.26)
-		driver.play("Driving", 0.4)
+		driver.ride()
 	else:
 		driver.visible = false
 
@@ -652,7 +769,7 @@ func sync(dt: float, steer: float) -> void:
 		w.rotate_x(speed * dt / 0.33)
 	for f in front:
 		f.rotation.y = lerpf(f.rotation.y, -steer * 0.45, k)
-	brake_mat.emission_energy_multiplier = 2.6 if acc < -3.0 else 0.25
+	brake.visible = acc < -3.0
 	if not bar.is_empty():
 		var on := ai == "chase"
 		var phase := int(Time.get_ticks_msec() / 180) % 2
